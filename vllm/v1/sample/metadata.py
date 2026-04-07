@@ -42,3 +42,7 @@ class SamplingMetadata:
 
     # Speculative token ids
     spec_token_ids: list[list[int]] | None = None
+
+    # Inverse-CDF sampling
+    # Shape [num_reqs]; None means use Gumbel-Max for all rows
+    icdf_u: torch.Tensor | None = None

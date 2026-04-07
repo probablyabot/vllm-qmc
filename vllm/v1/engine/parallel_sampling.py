@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import random
 from copy import copy
 from typing import cast
+
+import torch
 
 from vllm.outputs import CompletionOutput
 from vllm.sampling_params import RequestOutputKind, SamplingParams
@@ -49,6 +52,15 @@ class ParentRequest:
         self.max_num_generation_tokens = 0
         self.cached_child_sampling_params = None
 
+        # For lattice / stratified: pick a group-level base seed
+        # when the user did not provide one.
+        self._base_seed: int | None = (
+            random.randint(0, 2**31 - 1)
+            if sampling_params.sampling_method != "default"
+            and sampling_params.seed is None
+            else None
+        )
+
     def _get_child_sampling_params(
         self,
         index: int,
@@ -59,6 +71,9 @@ class ParentRequest:
         each child request requires a unique clone of
         parent `sampling_params` with a unique seed.
 
+        For non-default sampling methods, each child gets a unique `_noise_u`
+        value and caching is disabled.
+
         Args:
           index: index within `n` child requests
 
@@ -66,6 +81,39 @@ class ParentRequest:
           Child `sampling_params` instance.
         """
         seed = self.sampling_params.seed
+        method = self.sampling_params.sampling_method
+        n = self.sampling_params.n
+
+        # For non-default methods, always build a fresh child with unique _noise_u
+        if method != "default":
+            child_sampling_params = copy(self.sampling_params)
+            child_sampling_params.n = 1
+            # Prefer user seed; fall back to our randomly-generated base seed
+            base_seed = seed if seed is not None else self._base_seed
+
+            if method == "lattice" and base_seed is not None:
+                gen = torch.Generator()
+                gen.manual_seed(base_seed)
+                perm = torch.randperm(n, generator=gen)
+                offset = torch.rand(1, generator=gen).item()
+                child_sampling_params._noise_u = (
+                    (perm[index].item() / n) + offset
+                ) % 1.0
+
+            elif method == "stratified" and base_seed is not None:
+                gen = torch.Generator()
+                gen.manual_seed(base_seed)
+                u_base = torch.rand(n, generator=gen)
+                perm = torch.randperm(n, generator=gen)
+                child_sampling_params._noise_u = (
+                    perm[index].item() + u_base[index].item()
+                ) / n
+
+            if seed is not None:
+                child_sampling_params.seed = seed + index
+            return child_sampling_params
+
+        # Default method: use caching when there is no per-request seed
         if self.cached_child_sampling_params:
             # Reuse child sampling_params data structure
             return self.cached_child_sampling_params

@@ -97,11 +97,15 @@ class TopKTopPSampler(nn.Module):
         generators: dict[int, torch.Generator],
         k: torch.Tensor | None,
         p: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        icdf_u: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """
         PyTorch-native implementation of top-k and top-p sampling.
 
         The logits tensor may be updated in-place.
+
+        Returns:
+            (token_ids, processed_logits_or_None, updated_icdf_u_or_None)
         """
         logits = apply_top_k_top_p(logits, k, p)
         logits_to_return = None
@@ -110,7 +114,10 @@ class TopKTopPSampler(nn.Module):
         elif self.logprobs_mode == "processed_logprobs":
             logits_to_return = logits.log_softmax(dim=-1, dtype=torch.float32)
         probs = logits.softmax(dim=-1, dtype=torch.float32)
-        return random_sample(probs, generators), logits_to_return
+        if icdf_u is not None:
+            tokens, updated_u = icdf_sample(probs, icdf_u)
+            return tokens, logits_to_return, updated_u
+        return random_sample(probs, generators), logits_to_return, None
 
     def forward_cuda(
         self,
@@ -118,26 +125,27 @@ class TopKTopPSampler(nn.Module):
         generators: dict[int, torch.Generator],
         k: torch.Tensor | None,
         p: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        icdf_u: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """More optimized implementation for top-k and top-p sampling."""
         # We prefer `random_sample` over `flashinfer_sample` when sorting is
         # not needed. This is because `random_sample` does not require
         # CPU-GPU synchronization while `flashinfer_sample` does.
-        if (k is None and p is None) or generators:
+        if (k is None and p is None) or generators or icdf_u is not None:
             if generators:
                 logger.debug_once(
                     "FlashInfer 0.2.3+ does not support "
                     "per-request generators. Falling back to "
                     "PyTorch-native implementation."
                 )
-            return self.forward_native(logits, generators, k, p)
+            return self.forward_native(logits, generators, k, p, icdf_u)
         assert self.logprobs_mode not in ("processed_logits", "processed_logprobs"), (
             "FlashInfer does not support returning logits/logprobs"
         )
         # flashinfer sampling functions expect contiguous logits.
         # In flex_attn/triton_attn fp32 inference, logits can be non-contiguous
         # because of slicing operation in logits_processor.
-        return flashinfer_sample(logits.contiguous(), k, p, generators), None
+        return flashinfer_sample(logits.contiguous(), k, p, generators), None, None
 
     def forward_cpu(
         self,
@@ -145,7 +153,8 @@ class TopKTopPSampler(nn.Module):
         generators: dict[int, torch.Generator],
         k: torch.Tensor | None,
         p: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        icdf_u: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """
         PyTorch-native implementation of top-k and top-p sampling for CPU.
 
@@ -158,16 +167,20 @@ class TopKTopPSampler(nn.Module):
         elif self.logprobs_mode == "processed_logprobs":
             logits_to_return = logits.log_softmax(dim=-1, dtype=torch.float32)
 
-        if len(generators) != logits.shape[0]:
-            return compiled_random_sample(logits), logits_to_return
-
         probs = logits.softmax(dim=-1, dtype=torch.float32)
+        if icdf_u is not None:
+            tokens, updated_u = icdf_sample(probs, icdf_u)
+            return tokens, logits_to_return, updated_u
+
+        if len(generators) != logits.shape[0]:
+            return compiled_random_sample(logits), logits_to_return, None
+
         q = torch.empty_like(probs)
         q.exponential_()
         for i, generator in generators.items():
             q[i].exponential_(generator=generator)
 
-        return probs.div_(q).argmax(dim=-1).view(-1), logits_to_return
+        return probs.div_(q).argmax(dim=-1).view(-1), logits_to_return, None
 
     def forward_hip(
         self,
@@ -175,24 +188,25 @@ class TopKTopPSampler(nn.Module):
         generators: dict[int, torch.Generator],
         k: torch.Tensor | None,
         p: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        icdf_u: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         # FIXME: Fix aiter_sampler's accuracy issue and remove this flag
         DISABLE_AITER_SAMPLER = True
         """Optimized ROCm/aiter path (same structure as forward_cuda)."""
-        if (k is None and p is None) or generators:
+        if (k is None and p is None) or generators or icdf_u is not None:
             if generators:
                 logger.warning_once(
                     "aiter sampler does not support per-request generators; "
                     "falling back to PyTorch-native."
                 )
-            return self.forward_native(logits, generators, k, p)
+            return self.forward_native(logits, generators, k, p, icdf_u)
         assert self.logprobs_mode not in (
             "processed_logits",
             "processed_logprobs",
         ), "aiter sampler does not support returning logits/logprobs."
         if DISABLE_AITER_SAMPLER:
-            return self.forward_native(logits, generators, k, p)
-        return self.aiter_sample(logits, k, p, generators), None
+            return self.forward_native(logits, generators, k, p, icdf_u)
+        return self.aiter_sample(logits, k, p, generators), None, None
 
     def aiter_sample(
         self,
@@ -320,6 +334,36 @@ def apply_top_k_only(logits: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
     # Handle non-topk rows.
     top_k_mask.masked_fill_(no_top_k_mask.unsqueeze(1), -float("inf"))
     return logits.masked_fill_(logits < top_k_mask, -float("inf"))
+
+
+def icdf_sample(
+    probs: torch.Tensor,
+    u: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sample using the inverse-CDF transform (sequence-level, all rows).
+
+    Args:
+        probs: [batch, vocab] – already post top-k/top-p softmax probabilities.
+        u: [batch] – pre-computed uniform variates in [0, 1).
+
+    Returns:
+        (next_token_ids [batch], updated_u [batch]).
+    """
+    u_col = u.unsqueeze(1)                                    # [batch, 1]
+    k = int((probs > 0).sum(dim=-1).max().item())
+    sorted_p, sorted_idx = torch.topk(probs, k, dim=-1, sorted=True)
+    cdf = sorted_p.cumsum(dim=-1)
+    pos = torch.searchsorted(
+        cdf.contiguous(), u_col.contiguous()
+    ).clamp(max=k - 1)                                        # [batch, 1]
+    next_tokens = sorted_idx.gather(1, pos).squeeze(1)        # [batch]
+
+    samp_p = sorted_p.gather(1, pos)                          # [batch, 1]
+    lower = cdf.gather(1, pos) - samp_p                       # [batch, 1]
+    updated_u = ((u_col - lower) / samp_p.clamp(min=1e-30)
+                 ).squeeze(1)                                 # [batch]
+
+    return next_tokens, updated_u
 
 
 def random_sample(

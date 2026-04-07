@@ -93,7 +93,9 @@ class Sampler(nn.Module):
             logits, sampling_metadata, predict_bonus_token
         )
         # Sample the next token.
-        sampled, processed_logprobs = self.sample(logits, sampling_metadata)
+        sampled, processed_logprobs, updated_icdf_u = self.sample(
+            logits, sampling_metadata
+        )
         if processed_logprobs is not None:
             raw_logprobs = processed_logprobs
         # Convert sampled token ids to int64 (long) type to ensure compatibility
@@ -125,6 +127,7 @@ class Sampler(nn.Module):
             # token per request.
             sampled_token_ids=sampled.unsqueeze(-1),
             logprobs_tensors=logprobs_tensors,
+            updated_icdf_u=updated_icdf_u,
         )
         return sampler_output
 
@@ -149,11 +152,15 @@ class Sampler(nn.Module):
         logits: torch.Tensor,
         sampling_metadata: SamplingMetadata,
         logprobs_mode_override: LogprobsMode | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Sample logits based on sampling metadata.
 
         The various logits processing functions called in this method
         may update the logits tensor in-place.
+
+        Returns:
+            (sampled_token_ids, processed_logprobs_or_None,
+             updated_icdf_u_or_None)
         """
 
         logprobs_mode = logprobs_mode_override or self.logprobs_mode
@@ -169,7 +176,7 @@ class Sampler(nn.Module):
                         processed_logprobs = logits
                     elif logprobs_mode == "processed_logprobs":
                         processed_logprobs = self.compute_logprobs(logits)
-                return greedy_sampled, processed_logprobs
+                return greedy_sampled, processed_logprobs, None
 
         assert sampling_metadata.temperature is not None
 
@@ -184,15 +191,16 @@ class Sampler(nn.Module):
             logits = processor.apply(logits)
 
         # Apply top_k and/or top_p.
-        random_sampled, processed_logprobs = self.topk_topp_sampler(
+        random_sampled, processed_logprobs, updated_u = self.topk_topp_sampler(
             logits,
             sampling_metadata.generators,
             sampling_metadata.top_k,
             sampling_metadata.top_p,
+            icdf_u=sampling_metadata.icdf_u,
         )
 
         if greedy_sampled is None:
-            return random_sampled, processed_logprobs
+            return random_sampled, processed_logprobs, updated_u
 
         sampled = torch.where(
             sampling_metadata.temperature < _SAMPLING_EPS,
@@ -200,7 +208,7 @@ class Sampler(nn.Module):
             random_sampled,
             out=greedy_sampled,  # Reuse tensor
         )
-        return sampled, processed_logprobs
+        return sampled, processed_logprobs, updated_u
 
     @staticmethod
     def compute_logprobs(logits: torch.Tensor) -> torch.Tensor:

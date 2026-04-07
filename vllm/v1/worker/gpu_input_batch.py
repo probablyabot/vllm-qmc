@@ -49,6 +49,10 @@ class CachedRequestState:
     # Used when both async_scheduling and spec_decode are enabled.
     prev_num_draft_len: int = 0
 
+    # Inverse-CDF sampling: current u ∈ (0, 1) for this sequence.
+    # Updated each step for sequence-level sampling; None for Gumbel-Max.
+    icdf_u: float | None = None
+
     # for pooling models
     pooling_params: PoolingParams | None = None
     pooling_states: PoolingStates | None = None
@@ -233,6 +237,15 @@ class InputBatch:
         # generator should not be included in the dictionary.
         self.generators: dict[int, torch.Generator] = {}
 
+        # req_index -> current u value (for inverse-CDF sampling)
+        self.icdf_u_cpu: dict[int, float] = {}
+        # Pre-allocated GPU tensor; -1.0 sentinel means "use Gumbel-Max"
+        self.icdf_u_gpu = torch.full(
+            (max_num_reqs,), -1.0, dtype=torch.float32, device=device
+        )
+        # Tracks request IDs that use sequence-level icdf sampling
+        self.sequence_level_reqs: set[str] = set()
+
         self.num_logprobs: dict[str, int] = {}
 
         # To accumulate prompt logprobs tensor chunks across prefill steps.
@@ -388,6 +401,11 @@ class InputBatch:
             if request.generator is not None:
                 self.generators[req_index] = request.generator
 
+            if request.icdf_u is not None:
+                self.icdf_u_cpu[req_index] = request.icdf_u
+                self.icdf_u_gpu[req_index] = request.icdf_u
+                self.sequence_level_reqs.add(req_id)
+
             if sampling_params.logprobs is not None:
                 self.num_logprobs[req_id] = (
                     self.vocab_size
@@ -521,6 +539,9 @@ class InputBatch:
         self.presence_penalties_reqs.discard(req_id)
         self.repetition_penalties_reqs.discard(req_id)
         self.generators.pop(req_index, None)
+        if self.icdf_u_cpu.pop(req_index, None) is not None:
+            self.icdf_u_gpu[req_index] = -1.0
+        self.sequence_level_reqs.discard(req_id)
         self.num_logprobs.pop(req_id, None)
         self.in_progress_prompt_logprobs_cpu.pop(req_id, None)
         if self.prev_req_id_to_index is not None:
@@ -634,6 +655,11 @@ class InputBatch:
         )
 
         swap_dict_values(self.generators, i1, i2)
+        swap_dict_values(self.icdf_u_cpu, i1, i2)
+        self.icdf_u_gpu[i1], self.icdf_u_gpu[i2] = (
+            self.icdf_u_gpu[i2].clone(),
+            self.icdf_u_gpu[i1].clone(),
+        )
         swap_dict_values(self.bad_words_token_ids, i1, i2)
 
         if self.allowed_token_ids_mask_cpu_tensor is not None:
@@ -760,6 +786,14 @@ class InputBatch:
             if generator is not None:
                 self.generators[empty_index] = generator
 
+            u_val = self.icdf_u_cpu.pop(last_req_index, None)
+            if u_val is not None:
+                self.icdf_u_cpu[empty_index] = u_val
+                self.icdf_u_gpu[empty_index] = u_val
+            else:
+                self.icdf_u_cpu.pop(empty_index, None)
+                self.icdf_u_gpu[empty_index] = -1.0
+
             # TODO convert these to LogitsProcessors
             if self.allowed_token_ids_mask_cpu_tensor is not None:
                 self.allowed_token_ids_mask_cpu_tensor[empty_index] = (
@@ -883,7 +917,21 @@ class InputBatch:
             allowed_token_ids_mask=allowed_token_ids_mask,
             bad_words_token_ids=self.bad_words_token_ids,
             logitsprocs=self.logitsprocs,
+            icdf_u=self.icdf_u_gpu[:num_reqs] if self.icdf_u_cpu else None,
         )
+
+    def update_icdf_u(self, updates: dict[int, float]) -> None:
+        """Update icdf u values after sequence-level sampling.
+
+        Args:
+            updates: req_index -> new u value (only non-sentinel rows).
+        """
+        for req_index, u in updates.items():
+            self.icdf_u_cpu[req_index] = u
+            self.icdf_u_gpu[req_index] = u
+        # Refresh sampling_metadata so the next step picks up the new u values
+        if updates:
+            self.sampling_metadata = self._make_sampling_metadata()
 
     def get_pooling_params(self) -> list[PoolingParams]:
         assert len(self.req_ids) == len(self.pooling_params)

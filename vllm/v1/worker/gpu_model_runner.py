@@ -1160,6 +1160,9 @@ class GPUModelRunner(
                 num_computed_tokens=new_req_data.num_computed_tokens,
                 output_token_ids=[],
                 lora_request=new_req_data.lora_request,
+                icdf_u=(
+                    sampling_params._noise_u if sampling_params is not None else None
+                ),
             )
             self.requests[req_id] = req_state
             self.late_interaction_runner.register_request(req_id, pooling_params)
@@ -3316,6 +3319,21 @@ class GPUModelRunner(
             ec_connector_output,
         )
 
+    def _build_icdf_u_updates(
+        self, updated_u: torch.Tensor
+    ) -> dict[int, float]:
+        """Convert the GPU tensor of updated u values to a {req_index: u} dict.
+
+        Only includes rows where u >= 0 (i.e. icdf rows that were updated).
+        """
+        num_reqs = self.input_batch.num_reqs
+        u_slice = updated_u[:num_reqs].cpu()
+        return {
+            i: float(u_slice[i].item())
+            for i in range(num_reqs)
+            if u_slice[i].item() >= 0
+        }
+
     def _sample(
         self,
         logits: torch.Tensor | None,
@@ -4165,6 +4183,12 @@ class GPUModelRunner(
 
         with record_function_or_nullcontext("gpu_model_runner: sample"):
             sampler_output = self._sample(logits, spec_decode_metadata)
+
+        # Update sequence-level icdf u values when needed
+        if sampler_output.updated_icdf_u is not None:
+            updates = self._build_icdf_u_updates(sampler_output.updated_icdf_u)
+            if updates:
+                self.input_batch.update_icdf_u(updates)
 
         self._update_states_after_model_execute(
             sampler_output.sampled_token_ids, scheduler_output

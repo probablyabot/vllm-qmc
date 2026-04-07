@@ -296,6 +296,14 @@ class SamplingParams(
     '\\emoji \\emoji \\emoji ...'). This feature can detect such behavior
     and terminate early, saving time and tokens."""
 
+    # Lattice / stratified sampling
+    sampling_method: str = "default"
+    """Sampling method: 'default' (Gumbel-Max), 'lattice', or 'stratified'.
+    Non-default methods require n >= 2."""
+    _noise_u: float | None = None
+    """Internal: pre-computed u ∈ (0, 1) for this child sequence.
+    Set by ParentRequest; not intended for direct user use."""
+
     @staticmethod
     def from_optional(
         n: int | None = 1,
@@ -516,6 +524,13 @@ class SamplingParams(
             raise ValueError(
                 "stop strings are only supported when detokenize is True. "
                 "Set detokenize=True to use stop."
+            )
+
+        _valid_sampling_methods = ("default", "lattice", "stratified")
+        if self.sampling_method not in _valid_sampling_methods:
+            raise ValueError(
+                f"sampling_method must be one of {_valid_sampling_methods}, "
+                f"got '{self.sampling_method}'."
             )
 
     def _verify_greedy_sampling(self) -> None:

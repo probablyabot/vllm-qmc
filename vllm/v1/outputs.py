@@ -123,6 +123,9 @@ class SamplerOutput:
     # PLACEHOLDER_TOKEN_ID (-1 by default) is used for padding.
     sampled_token_ids: torch.Tensor
     logprobs_tensors: LogprobsTensors | None
+    # [num_reqs]; -1 sentinel for non-icdf rows.
+    # Non-None only when sequence-level icdf sampling is active.
+    updated_icdf_u: torch.Tensor | None = None
 
 
 T = TypeVar("T")
