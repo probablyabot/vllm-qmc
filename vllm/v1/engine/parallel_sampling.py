@@ -94,19 +94,17 @@ class ParentRequest:
             if method == "lattice" and base_seed is not None:
                 gen = torch.Generator()
                 gen.manual_seed(base_seed)
-                perm = torch.randperm(n, generator=gen)
                 offset = torch.rand(1, generator=gen).item()
                 child_sampling_params._noise_u = (
-                    (perm[index].item() / n) + offset
+                    (index / n) + offset
                 ) % 1.0
 
             elif method == "stratified" and base_seed is not None:
                 gen = torch.Generator()
                 gen.manual_seed(base_seed)
                 u_base = torch.rand(n, generator=gen)
-                perm = torch.randperm(n, generator=gen)
                 child_sampling_params._noise_u = (
-                    perm[index].item() + u_base[index].item()
+                    index + u_base[index].item()
                 ) / n
 
             if seed is not None:
