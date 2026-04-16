@@ -25,8 +25,8 @@ def test_icdf_sample_deterministic():
     # Uniform distribution: bucket width = 1/vocab each
     probs = _make_probs(vocab)
 
-    # Use topk (matching icdf_sample internals) for the expected sort order.
-    sorted_p, sorted_idx = torch.topk(probs, vocab, dim=-1, sorted=True)
+    # Use sort (matching icdf_sample internals) for the expected sort order.
+    sorted_p, sorted_idx = torch.sort(probs, dim=-1, descending=True)
     cdf = sorted_p.cumsum(dim=-1)  # [1, vocab]
 
     # Choose u that falls exactly in the 3rd bucket (0-indexed: 2)

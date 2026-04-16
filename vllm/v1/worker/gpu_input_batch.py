@@ -926,12 +926,17 @@ class InputBatch:
         Args:
             updates: req_index -> new u value (only non-sentinel rows).
         """
-        for req_index, u in updates.items():
-            self.icdf_u_cpu[req_index] = u
-            self.icdf_u_gpu[req_index] = u
-        # Refresh sampling_metadata so the next step picks up the new u values
-        if updates:
-            self.sampling_metadata = self._make_sampling_metadata()
+        if not updates:
+            return
+        indices = list(updates.keys())
+        values = [updates[i] for i in indices]
+        for i, u in zip(indices, values):
+            self.icdf_u_cpu[i] = u
+        # Batch GPU write: sampling_metadata.icdf_u is a view of
+        # icdf_u_gpu, so in-place updates are visible without rebuilding.
+        idx_t = torch.tensor(indices, dtype=torch.long, device=self.device)
+        val_t = torch.tensor(values, dtype=torch.float32, device=self.device)
+        self.icdf_u_gpu[idx_t] = val_t
 
     def get_pooling_params(self) -> list[PoolingParams]:
         assert len(self.req_ids) == len(self.pooling_params)

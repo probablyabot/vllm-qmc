@@ -115,6 +115,11 @@ class TopKTopPSampler(nn.Module):
             logits_to_return = logits.log_softmax(dim=-1, dtype=torch.float32)
         probs = logits.softmax(dim=-1, dtype=torch.float32)
         if icdf_u is not None:
+            # NOTE: When icdf_u is provided, ALL rows use inverse-CDF sampling.
+            # We assume batches never mix icdf (lattice/stratified) and
+            # Gumbel-Max (default) requests. If this assumption is violated,
+            # default-method rows will be sampled via icdf with arbitrary u
+            # values, producing incorrect results silently.
             tokens, updated_u = icdf_sample(probs, icdf_u)
             return tokens, logits_to_return, updated_u
         return random_sample(probs, generators), logits_to_return, None
@@ -342,6 +347,10 @@ def icdf_sample(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Sample using the inverse-CDF transform (sequence-level, all rows).
 
+    Used by lattice and stratified sampling methods (QMC). This function
+    assumes ALL rows in the batch use icdf sampling — batches must never
+    mix icdf and Gumbel-Max (default) requests.
+
     Args:
         probs: [batch, vocab] – already post top-k/top-p softmax probabilities.
         u: [batch] – pre-computed uniform variates in [0, 1).
@@ -350,18 +359,17 @@ def icdf_sample(
         (next_token_ids [batch], updated_u [batch]).
     """
     u_col = u.unsqueeze(1)                                    # [batch, 1]
-    k = int((probs > 0).sum(dim=-1).max().item())
-    sorted_p, sorted_idx = torch.topk(probs, k, dim=-1, sorted=True)
+    sorted_p, sorted_idx = probs.sort(dim=-1, descending=True)
     cdf = sorted_p.cumsum(dim=-1)
     pos = torch.searchsorted(
-        cdf.contiguous(), u_col.contiguous()
-    ).clamp(max=k - 1)                                        # [batch, 1]
+        cdf, u_col
+    ).clamp(max=probs.shape[-1] - 1)                          # [batch, 1]
     next_tokens = sorted_idx.gather(1, pos).squeeze(1)        # [batch]
 
     samp_p = sorted_p.gather(1, pos)                          # [batch, 1]
     lower = cdf.gather(1, pos) - samp_p                       # [batch, 1]
     updated_u = ((u_col - lower) / samp_p.clamp(min=1e-30)
-                 ).squeeze(1)                                 # [batch]
+                 ).squeeze(1).clamp(0.0, 1.0 - 1e-6)          # [batch]
 
     return next_tokens, updated_u
 

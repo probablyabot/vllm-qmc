@@ -3327,11 +3327,11 @@ class GPUModelRunner(
         Only includes rows where u >= 0 (i.e. icdf rows that were updated).
         """
         num_reqs = self.input_batch.num_reqs
-        u_slice = updated_u[:num_reqs].cpu()
+        u_list = updated_u[:num_reqs].tolist()
         return {
-            i: float(u_slice[i].item())
+            i: u_list[i]
             for i in range(num_reqs)
-            if u_slice[i].item() >= 0
+            if u_list[i] >= 0
         }
 
     def _sample(
