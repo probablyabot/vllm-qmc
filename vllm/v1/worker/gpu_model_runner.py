@@ -158,8 +158,9 @@ from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
 from vllm.v1.sample.logits_processor import LogitsProcessors, build_logitsprocs
 from vllm.v1.sample.logits_processor.interface import LogitsProcessor
 from vllm.v1.sample.metadata import SamplingMetadata
+from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.sample.rejection_sampler import RejectionSampler
-from vllm.v1.sample.sampler import Sampler
+from vllm.v1.sample.sampler import Sampler, _SAMPLING_EPS
 from vllm.v1.spec_decode.draft_model import DraftModelProposer
 from vllm.v1.spec_decode.eagle import EagleProposer
 from vllm.v1.spec_decode.extract_hidden_states import ExtractHiddenStatesProposer
@@ -5092,6 +5093,33 @@ class GPUModelRunner(
             tgt_token_ids = prompt_token_ids[start_tok : start_tok + num_logits]
 
             # Compute prompt logprobs.
+            # In processed_logprobs mode, mirror what the sampler does for
+            # generated tokens: apply temperature scaling and top_k/top_p
+            # filtering so the returned logprobs reflect the actual sampling
+            # distribution rather than the raw pre-sampling distribution.
+            if self.sampler.logprobs_mode == "processed_logprobs":
+                sp = request.sampling_params
+                if sp is not None:
+                    temp = sp.temperature
+                    if temp > _SAMPLING_EPS:
+                        logits = logits.float() / temp
+                    top_k = sp.top_k   # 0 means disabled
+                    top_p = sp.top_p   # 1.0 means disabled
+                    k_enabled = top_k not in (0, -1)
+                    p_enabled = top_p < 1.0 - _SAMPLING_EPS
+                    if k_enabled or p_enabled:
+                        n = logits.shape[0]
+                        k_tensor = (
+                            torch.full((n,), top_k, dtype=torch.long,
+                                       device=logits.device)
+                            if k_enabled else None
+                        )
+                        p_tensor = (
+                            torch.full((n,), top_p, dtype=torch.float32,
+                                       device=logits.device)
+                            if p_enabled else None
+                        )
+                        logits = apply_top_k_top_p(logits, k_tensor, p_tensor)
             logprobs = self.sampler.compute_logprobs(logits)
             token_ids, logprobs, ranks, _ = self.sampler.gather_logprobs(
                 logprobs, num_prompt_logprobs, tgt_token_ids
