@@ -358,18 +358,25 @@ def icdf_sample(
     Returns:
         (next_token_ids [batch], updated_u [batch]).
     """
-    u_col = u.unsqueeze(1)                                    # [batch, 1]
-    sorted_p, sorted_idx = probs.sort(dim=-1, descending=True)
-    cdf = sorted_p.cumsum(dim=-1)
-    pos = torch.searchsorted(
-        cdf, u_col
-    ).clamp(max=probs.shape[-1] - 1)                          # [batch, 1]
-    next_tokens = sorted_idx.gather(1, pos).squeeze(1)        # [batch]
+    u_col = u.unsqueeze(1)                                     # [batch, 1]
 
-    samp_p = sorted_p.gather(1, pos)                          # [batch, 1]
-    lower = cdf.gather(1, pos) - samp_p                       # [batch, 1]
-    updated_u = ((u_col - lower) / samp_p.clamp(min=1e-30)
-                 ).squeeze(1).clamp(0.0, 1.0 - 1e-6)          # [batch]
+    # probs arrive in vocab order (apply_top_k_top_p scatter-back), not sorted.
+    # After top-k/top-p most entries are zero; topk(k) gives a
+    # [batch, k] tensor instead of [batch, vocab], avoiding a full-vocab
+    # sort and cumsum. One scalar CPU sync is acceptable on this QMC-only path.
+    k = int((probs > 0).sum(dim=-1).max().item())
+
+    sorted_p, sorted_idx = probs.topk(k, dim=-1, sorted=True)
+
+    cdf = sorted_p.cumsum(dim=-1)                              # [batch, k]
+    pos = torch.searchsorted(cdf, u_col).clamp(max=k - 1)     # [batch, 1]
+    next_tokens = sorted_idx.gather(1, pos).squeeze(1)         # [batch]
+
+    samp_p = sorted_p.gather(1, pos)                           # [batch, 1]
+    lower = cdf.gather(1, pos) - samp_p                        # [batch, 1]
+    updated_u = (
+        (u_col - lower) / samp_p.clamp(min=1e-30)
+    ).squeeze(1).clamp(0.0, 1.0 - 1e-6)                       # [batch]
 
     return next_tokens, updated_u
 
