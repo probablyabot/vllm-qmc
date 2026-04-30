@@ -358,7 +358,9 @@ def icdf_sample(
     Returns:
         (next_token_ids [batch], updated_u [batch]).
     """
-    u_col = u.unsqueeze(1)                                     # [batch, 1]
+    # Sampling probabilities are float32; 1e-7 is the smallest simple
+    # decimal epsilon that keeps 1 - eps below 1.0 in float32.
+    u_col = u.unsqueeze(1).clamp(0.0, 1.0 - 1e-7)             # [batch, 1]
 
     # probs arrive in vocab order (apply_top_k_top_p scatter-back), not sorted.
     # After top-k/top-p most entries are zero; topk(k) gives a
@@ -374,9 +376,7 @@ def icdf_sample(
 
     samp_p = sorted_p.gather(1, pos)                           # [batch, 1]
     lower = cdf.gather(1, pos) - samp_p                        # [batch, 1]
-    updated_u = (
-        (u_col - lower) / samp_p.clamp(min=1e-30)
-    ).squeeze(1).clamp(0.0, 1.0 - 1e-6)                       # [batch]
+    updated_u = ((u_col - lower) / samp_p).squeeze(1)          # [batch]
 
     return next_tokens, updated_u
 

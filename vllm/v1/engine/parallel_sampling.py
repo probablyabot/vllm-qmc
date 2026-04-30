@@ -52,14 +52,34 @@ class ParentRequest:
         self.max_num_generation_tokens = 0
         self.cached_child_sampling_params = None
 
-        # For lattice / stratified: pick a group-level base seed
-        # when the user did not provide one.
+        # For lattice / stratified: pick a group-level base seed when the user
+        # did not provide one, then precompute one u value per child.
         self._base_seed: int | None = (
             random.randint(0, 2**31 - 1)
             if sampling_params.sampling_method != "default"
             and sampling_params.seed is None
             else None
         )
+        self._child_noise_u: list[float] | None = None
+        method = sampling_params.sampling_method
+        if method != "default":
+            base_seed = (
+                sampling_params.seed
+                if sampling_params.seed is not None
+                else self._base_seed
+            )
+            assert base_seed is not None
+            gen = torch.Generator()
+            gen.manual_seed(base_seed)
+            n = sampling_params.n
+            if method == "lattice":
+                offset = torch.rand(1, generator=gen).item()
+                self._child_noise_u = [((i / n) + offset) % 1.0 for i in range(n)]
+            elif method == "stratified":
+                u_base = torch.rand(n, generator=gen)
+                self._child_noise_u = [
+                    (i + u_base[i].item()) / n for i in range(n)
+                ]
 
     def _get_child_sampling_params(
         self,
@@ -82,30 +102,13 @@ class ParentRequest:
         """
         seed = self.sampling_params.seed
         method = self.sampling_params.sampling_method
-        n = self.sampling_params.n
 
         # For non-default methods, always build a fresh child with unique _noise_u
         if method != "default":
             child_sampling_params = copy(self.sampling_params)
             child_sampling_params.n = 1
-            # Prefer user seed; fall back to our randomly-generated base seed
-            base_seed = seed if seed is not None else self._base_seed
-
-            if method == "lattice" and base_seed is not None:
-                gen = torch.Generator()
-                gen.manual_seed(base_seed)
-                offset = torch.rand(1, generator=gen).item()
-                child_sampling_params._noise_u = (
-                    (index / n) + offset
-                ) % 1.0
-
-            elif method == "stratified" and base_seed is not None:
-                gen = torch.Generator()
-                gen.manual_seed(base_seed)
-                u_base = torch.rand(n, generator=gen)
-                child_sampling_params._noise_u = (
-                    index + u_base[index].item()
-                ) / n
+            assert self._child_noise_u is not None
+            child_sampling_params._noise_u = self._child_noise_u[index]
 
             if seed is not None:
                 child_sampling_params.seed = seed + index

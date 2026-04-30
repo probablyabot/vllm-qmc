@@ -192,8 +192,8 @@ def test_sequence_level_u_within_selected_bucket():
 
     assert updated_u is not None
     u_new = updated_u[0].item()
-    assert 1e-6 <= u_new <= 1 - 1e-6, (
-        f"Updated u={u_new} is outside (1e-6, 1-1e-6)"
+    assert 0.0 <= u_new <= 1 - 1e-7, (
+        f"Updated u={u_new} is outside [0, 1-1e-7]"
     )
 
     # Verify it's within the selected bucket
