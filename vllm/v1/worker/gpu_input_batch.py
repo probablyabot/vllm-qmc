@@ -49,9 +49,11 @@ class CachedRequestState:
     # Used when both async_scheduling and spec_decode are enabled.
     prev_num_draft_len: int = 0
 
-    # Inverse-CDF sampling: current u ∈ (0, 1) for this sequence.
-    # Updated each step for sequence-level sampling; None for Gumbel-Max.
-    icdf_u: float | None = None
+    # Inverse-CDF sampling noise. A length-1 list for lattice/stratified (the
+    # initial u; subsequent steps reuse the CRN residual). A length-max_tokens
+    # list for 'sobol' (one Sobol coordinate per token position, indexed by
+    # step instead of residual-forwarded). None for Gumbel-Max.
+    icdf_u: list[float] | None = None
 
     # for pooling models
     pooling_params: PoolingParams | None = None
@@ -402,8 +404,9 @@ class InputBatch:
                 self.generators[req_index] = request.generator
 
             if request.icdf_u is not None:
-                self.icdf_u_cpu[req_index] = request.icdf_u
-                self.icdf_u_gpu[req_index] = request.icdf_u
+                u0 = request.icdf_u[0]
+                self.icdf_u_cpu[req_index] = u0
+                self.icdf_u_gpu[req_index] = u0
                 self.sequence_level_reqs.add(req_id)
 
             if sampling_params.logprobs is not None:

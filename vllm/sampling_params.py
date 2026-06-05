@@ -296,13 +296,17 @@ class SamplingParams(
     '\\emoji \\emoji \\emoji ...'). This feature can detect such behavior
     and terminate early, saving time and tokens."""
 
-    # Lattice / stratified sampling
+    # Lattice / stratified / sobol sampling
     sampling_method: str = "default"
-    """Sampling method: 'default' (Gumbel-Max), 'lattice', or 'stratified'.
-    Non-default methods require n >= 2."""
-    _noise_u: float | None = None
-    """Internal: pre-computed u ∈ (0, 1) for this child sequence.
-    Set by ParentRequest; not intended for direct user use."""
+    """Sampling method: 'default' (Gumbel-Max), 'lattice', 'stratified', or
+    'sobol'. Non-default methods require n >= 2. 'sobol' draws each child's
+    per-token noise from a single Sobol point in [0, 1]^max_tokens, so it
+    additionally requires max_tokens to be set."""
+    _noise_u: list[float] | None = None
+    """Internal: pre-computed u ∈ (0, 1) values for this child sequence. A
+    length-1 list for 'lattice'/'stratified' (single seed, CRN-forwarded each
+    step); a length-max_tokens list for 'sobol' (one Sobol coordinate per
+    token position). Set by ParentRequest; not intended for direct user use."""
 
     @staticmethod
     def from_optional(
@@ -526,11 +530,16 @@ class SamplingParams(
                 "Set detokenize=True to use stop."
             )
 
-        _valid_sampling_methods = ("default", "lattice", "stratified")
+        _valid_sampling_methods = ("default", "lattice", "stratified", "sobol")
         if self.sampling_method not in _valid_sampling_methods:
             raise ValueError(
                 f"sampling_method must be one of {_valid_sampling_methods}, "
                 f"got '{self.sampling_method}'."
+            )
+        if self.sampling_method == "sobol" and self.max_tokens is None:
+            raise ValueError(
+                "sampling_method='sobol' requires max_tokens to be set "
+                "(the Sobol point's dimension is max_tokens)."
             )
 
     def _verify_greedy_sampling(self) -> None:

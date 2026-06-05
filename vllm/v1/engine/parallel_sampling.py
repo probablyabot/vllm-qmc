@@ -60,7 +60,9 @@ class ParentRequest:
             and sampling_params.seed is None
             else None
         )
-        self._child_noise_u: list[float] | None = None
+        # Each child's noise: a length-1 list for lattice/stratified (initial
+        # u, CRN-forwarded), or a length-max_tokens list for sobol.
+        self._child_noise_u: list[list[float]] | None = None
         method = sampling_params.sampling_method
         if method != "default":
             base_seed = (
@@ -74,12 +76,33 @@ class ParentRequest:
             n = sampling_params.n
             if method == "lattice":
                 offset = torch.rand(1, generator=gen).item()
-                self._child_noise_u = [((i / n) + offset) % 1.0 for i in range(n)]
+                self._child_noise_u = [[((i / n) + offset) % 1.0] for i in range(n)]
             elif method == "stratified":
                 u_base = torch.rand(n, generator=gen)
                 self._child_noise_u = [
-                    (i + u_base[i].item()) / n for i in range(n)
+                    [(i + u_base[i].item()) / n] for i in range(n)
                 ]
+            elif method == "sobol":
+                # Draw n unscrambled Sobol points in [0, 1]^max_tokens and
+                # apply a random shift (mod 1) shared across all n points
+                # (Cranley-Patterson rotation). Row i is child i's per-token
+                # noise vector; column t is the u value used at token position
+                # t. draw_base2 produces 2^m points (the only count for which
+                # Sobol's balance properties hold); we draw the smallest
+                # 2^m >= n and slice to n.
+                assert sampling_params.max_tokens is not None
+                dim = sampling_params.max_tokens
+                sobol = torch.quasirandom.SobolEngine(
+                    dimension=dim, scramble=False, seed=base_seed
+                )
+                m = (n - 1).bit_length()  # ceil(log2(n)), with n=1 -> m=0
+                points = sobol.draw_base2(m, dtype=torch.float32)[:n]  # [n, dim]
+                shift = torch.rand(dim, generator=gen, dtype=torch.float32)
+                points = (points + shift) % 1.0
+                # Avoid the 0.0 endpoint that SobolEngine can emit; icdf_sample
+                # clamps below 1 - 1e-7 already.
+                points = points.clamp_(min=1e-7, max=1.0 - 1e-7)
+                self._child_noise_u = [points[i].tolist() for i in range(n)]
 
     def _get_child_sampling_params(
         self,

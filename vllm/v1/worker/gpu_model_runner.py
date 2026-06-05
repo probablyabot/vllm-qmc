@@ -3326,14 +3326,32 @@ class GPUModelRunner(
         """Convert the GPU tensor of updated u values to a {req_index: u} dict.
 
         Only includes rows where u >= 0 (i.e. icdf rows that were updated).
+
+        For rows whose icdf_u sequence has length > 1 ('sobol'), the icdf
+        residual is discarded and replaced with the next coordinate of the
+        request's precomputed noise vector.
         """
         num_reqs = self.input_batch.num_reqs
         u_list = updated_u[:num_reqs].tolist()
-        return {
-            i: u_list[i]
-            for i in range(num_reqs)
-            if u_list[i] >= 0
-        }
+        updates: dict[int, float] = {}
+        req_ids = self.input_batch.req_ids
+        for i in range(num_reqs):
+            u = u_list[i]
+            if u < 0:
+                continue
+            req_state = self.requests.get(req_ids[i])
+            seq = req_state.icdf_u if req_state is not None else None
+            if seq is not None and len(seq) > 1:
+                # output_token_ids has not yet been updated with this step's
+                # sampled token, so its current length equals the index of the
+                # u just consumed; the next step needs the following coord.
+                next_idx = len(req_state.output_token_ids) + 1
+                if next_idx >= len(seq):
+                    next_idx = len(seq) - 1
+                updates[i] = seq[next_idx]
+            else:
+                updates[i] = u
+        return updates
 
     def _sample(
         self,
