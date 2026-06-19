@@ -107,6 +107,21 @@ class TopKTopPSampler(nn.Module):
         Returns:
             (token_ids, processed_logits_or_None, updated_icdf_u_or_None)
         """
+        # Fused top-k/top-p + inverse-CDF fast path (CUDA): skip the
+        # apply_top_k_top_p sort and sample directly from full-vocab softmax in
+        # one kernel. Only when no processed logits/logprobs are requested
+        # (the fused path does not materialize the filtered logits).
+        if (
+            icdf_u is not None
+            and (k is not None or p is not None)
+            and logits.is_cuda
+            and self.logprobs_mode not in ("processed_logits", "processed_logprobs")
+            and is_flashinfer_topk_topp_icdf_available()
+        ):
+            probs = logits.softmax(dim=-1, dtype=torch.float32)
+            tokens, updated_u = flashinfer_topk_topp_icdf_sample(probs, u=icdf_u, k=k, p=p)
+            return tokens, None, updated_u
+
         logits = apply_top_k_top_p(logits, k, p)
         logits_to_return = None
         if self.logprobs_mode == "processed_logits":
@@ -120,7 +135,7 @@ class TopKTopPSampler(nn.Module):
             # Gumbel-Max (default) requests. If this assumption is violated,
             # default-method rows will be sampled via icdf with arbitrary u
             # values, producing incorrect results silently.
-            tokens, updated_u = icdf_sample(probs, icdf_u)
+            tokens, updated_u = dispatch_icdf_sample(probs, icdf_u)
             return tokens, logits_to_return, updated_u
         return random_sample(probs, generators), logits_to_return, None
 
@@ -339,6 +354,137 @@ def apply_top_k_only(logits: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
     # Handle non-topk rows.
     top_k_mask.masked_fill_(no_top_k_mask.unsqueeze(1), -float("inf"))
     return logits.masked_fill_(logits < top_k_mask, -float("inf"))
+
+
+_FLASHINFER_ICDF_CACHE: dict[str, bool] = {}
+
+
+def _flashinfer_sampling_has(attr: str) -> bool:
+    """Cached check that FlashInfer exposes sampling op `attr`, gated by the
+    VLLM_USE_FLASHINFER_ICDF opt-in flag and a CUDA platform."""
+    if attr in _FLASHINFER_ICDF_CACHE:
+        return _FLASHINFER_ICDF_CACHE[attr]
+    available = False
+    if envs.VLLM_USE_FLASHINFER_ICDF and current_platform.is_cuda():
+        try:
+            import flashinfer.sampling  # noqa: F401
+
+            available = hasattr(flashinfer.sampling, attr)
+            if not available:
+                logger.warning_once(
+                    f"VLLM_USE_FLASHINFER_ICDF=1 but the installed FlashInfer "
+                    f"does not expose {attr}. Falling back to the PyTorch "
+                    f"icdf_sample implementation."
+                )
+        except ImportError:
+            logger.warning_once(
+                "VLLM_USE_FLASHINFER_ICDF=1 but FlashInfer is not installed. "
+                "Falling back to the PyTorch icdf_sample implementation."
+            )
+    _FLASHINFER_ICDF_CACHE[attr] = available
+    return available
+
+
+def is_flashinfer_icdf_available() -> bool:
+    """Whether the plain fused FlashInfer inverse-CDF kernel can be used."""
+    avail = _flashinfer_sampling_has("icdf_sampling_from_probs")
+    if avail:
+        logger.info_once("Using fused FlashInfer inverse-CDF sampler.")
+    return avail
+
+
+def is_flashinfer_topk_topp_icdf_available() -> bool:
+    """Whether the fused top-k+top-p+inverse-CDF FlashInfer kernel can be used.
+
+    When available, the whole `apply_top_k_top_p -> softmax -> icdf_sample`
+    pipeline is replaced by a single kernel that takes full-vocab softmax probs
+    plus k/p directly (no sort).
+    """
+    avail = _flashinfer_sampling_has("top_k_top_p_icdf_sampling_from_probs")
+    if avail:
+        logger.info_once("Using fused FlashInfer top-k/top-p + inverse-CDF sampler.")
+    return avail
+
+
+def dispatch_icdf_sample(
+    probs: torch.Tensor,
+    u: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Route inverse-CDF sampling to the fused kernel when available.
+
+    Falls back to the PyTorch `icdf_sample` reference implementation otherwise
+    (and always on CPU). The contract is identical: returns
+    (next_token_ids [batch], updated_u [batch]).
+    """
+    if probs.is_cuda and is_flashinfer_icdf_available():
+        return flashinfer_icdf_sample(probs, u)
+    return icdf_sample(probs, u)
+
+
+def flashinfer_icdf_sample(
+    probs: torch.Tensor,
+    u: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused FlashInfer inverse-CDF sampling.
+
+    Computes the descending-order inverse-CDF token and the rescaled residual
+    `updated_u` in a single CUDA kernel launch, with no GPU->CPU sync and no
+    full-vocab sort. Statistically and (within float tolerance) numerically
+    equivalent to `icdf_sample`; see
+    tests/v1/sample/test_lattice_stratified_sampling.py for parity checks.
+
+    Args:
+        probs: [batch, vocab] post top-k/top-p softmax probabilities.
+        u: [batch] pre-computed uniform variates in [0, 1).
+
+    Returns:
+        (next_token_ids [batch], updated_u [batch]).
+    """
+    import flashinfer.sampling
+
+    # FlashInfer kernels expect contiguous fp32 probs and a contiguous u.
+    next_tokens, updated_u = flashinfer.sampling.icdf_sampling_from_probs(
+        probs.contiguous(),
+        u.contiguous(),
+        deterministic=True,
+    )
+    return next_tokens.view(-1), updated_u.view(-1)
+
+
+def flashinfer_topk_topp_icdf_sample(
+    probs: torch.Tensor,
+    u: torch.Tensor,
+    k: torch.Tensor | None,
+    p: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused top-k + top-p + inverse-CDF sampling in a single CUDA kernel.
+
+    Takes FULL-vocab softmax `probs` (NOT pre-filtered) plus per-row k/p, applies
+    the top-k INTERSECT top-p filter, renormalizes, and returns the descending
+    inverse-CDF token + residual. Replaces the `apply_top_k_top_p` sort entirely.
+
+    Args:
+        probs: [batch, vocab] full-vocab softmax probabilities.
+        u: [batch] pre-computed uniform variates in [0, 1).
+        k: [batch] top-k tensor or None (None -> no top-k).
+        p: [batch] top-p tensor or None (None -> no top-p).
+
+    Returns:
+        (next_token_ids [batch], updated_u [batch]).
+    """
+    import flashinfer.sampling
+
+    vocab = probs.shape[-1]
+    top_k = k if k is not None else vocab
+    top_p = p if p is not None else 1.0
+    next_tokens, updated_u = flashinfer.sampling.top_k_top_p_icdf_sampling_from_probs(
+        probs.contiguous(),
+        u.contiguous(),
+        top_k,
+        top_p,
+        deterministic=True,
+    )
+    return next_tokens.view(-1), updated_u.view(-1)
 
 
 def icdf_sample(

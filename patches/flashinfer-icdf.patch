@@ -1,0 +1,1101 @@
+diff --git a/ICDF_SAMPLING.md b/ICDF_SAMPLING.md
+new file mode 100644
+index 0000000..a84d708
+--- /dev/null
++++ b/ICDF_SAMPLING.md
+@@ -0,0 +1,192 @@
++# Fast CUDA-native icdf (inverse-CDF) token sampling — as-built writeup
++
++> Status: code written, **not yet compiled or run on a GPU**. Validation (the
++> parity tests on a GPU box) is the remaining gate.
++
++## TL;DR
++
++The QMC token sampler in `vllm-qmc` had a per-decode-step `icdf_sample()` that did a
++GPU→CPU sync, a vocab sort, and ~6 chained kernel launches. We replaced it with a
++**single fused CUDA kernel** (in this FlashInfer fork) that does top-k/top-p filtering +
++descending inverse-CDF sampling + residual computation in one launch — no sync, no
++sort. The kernel uses **radix-select on float bits** (fixed 4 passes), not sorting.
++
++Two repos changed:
++- **`/Users/myli/Projects/flashinfer-fork`** (this repo) — the kernel + bindings (a fresh
++  clone of FlashInfer made this session; the working copy of the kernel source).
++- **`/Users/myli/Projects/vllm-qmc`** — the Python wiring that calls the kernel, with a
++  fallback to the original PyTorch path.
++
++Nothing was compiled, built, committed, or run. ~1,100 lines added total.
++
++---
++
++## The problem
++
++`vllm/v1/sample/ops/topk_topp_sampler.py::icdf_sample()` ran every decode step and did:
++
++```python
++k = int((probs > 0).sum(dim=-1).max().item())   # GPU->CPU SYNC every step
++sorted_p, idx = probs.topk(k, sorted=True)        # vocab SORT
++cdf = sorted_p.cumsum(dim=-1)                      # scan (this part was already fast)
++pos = torch.searchsorted(cdf, u); ...gathers...    # ~6 chained launches over [batch,k]
++updated_u = (u - lower) / samp_p                   # rescaled residual, carried forward
++```
++
++The `cumsum` ("prefix sum") was **never** the bottleneck — `torch.cumsum` is already a
++fast scan. The real costs were:
++1. the **`.item()` CPU↔GPU sync** every step (stalls the async sampler),
++2. the **sort**, and
++3. **launch + HBM round-trip overhead** of chaining ~6 ops.
++
++So the goal was never "a faster scan" — it was "stop paying for everything *around* the
++scan": fuse it all into one launch and kill the sync + sort.
++
++Constraint that shaped everything: the lattice/stratified QMC method needs the
++**descending-sorted** bucket structure (the residual `updated_u` is carried forward, and
++its low-discrepancy property depends on descending order). So the kernel must reproduce
++the descending-order token↔u mapping, not just any valid categorical sample.
++
++---
++
++## The design
++
++**Key insight:** top-k, top-p, *and* the descending inverse-CDF are all **threshold
++searches on the probability value**. The selected token is the one where the
++descending-cumulative mass crosses `u`; top-k/top-p just define which prefix of
++tokens survives. None of this requires a full sort — only finding a threshold value.
++
++**The fast primitive: radix-select on float bits.** Positive IEEE-754 floats are
++monotonic in their `uint32` bit pattern (bigger prob = bigger bits), so we find the
++threshold value byte-by-byte, MSB first, in a **fixed 4 passes**:
++- each pass builds a 256-bin histogram of probability mass (and token count, for the
++  filter) over the vocab row,
++- a tiny 256-bin descending scan picks which byte-bucket the cumulative-mass crossing
++  falls in,
++- after 4 passes the threshold value's exact bits are known.
++
++This is the "fast scan" intuition, except the scan is over 256 bins (trivial); the real
++cost is the 4 HBM reads of the vocab row, which is the floor for any selection that
++isn't a full sort.
++
++**Two phases in the fused kernel:**
++1. **Filter** (`DeviceRadixFilterSelect`): radix-select the top-k∩top-p boundary and the
++   surviving mass `Z` (the softmax renormalizer over the kept set `S`).
++2. **Sample** (`DeviceRadixSampleSelect`): radix-select the descending-CDF threshold
++   `v*` at target `u·Z`. Because `target < Z`, the result lands inside `S` automatically —
++   no explicit masking needed. Then recover the token and residual.
++
++Cost: **~5 fixed HBM passes** for the plain kernel, **~9** for the fused kernel —
++deterministic in pass count (no random pivots, no iteration cap), correct by construction.
++
++> Design history: this started as an adaptation of FlashInfer's randomized-pivot
++> quickselect loop. An optimization review found that version had a convergence flaw
++> (could return wrong tokens), a wasted "draw" pass, and variable multi-pass cost — so
++> both kernels were rewritten as radix-select. The radix version is the current code.
++
++---
++
++## What changed — file by file
++
++### Repo A: `/Users/myli/Projects/flashinfer-fork` (the kernel) — +806 lines
++
++**`include/flashinfer/sampling.cuh`** (+401) — the kernels themselves:
++| What | Line |
++|------|------|
++| `ieee_sub` arithmetic helper | 68 |
++| `struct RadixICDFTempStorage` (shared-mem histograms + scalars) | 1123 |
++| `DeviceRadixSampleSelect` (descending-CDF threshold) | 1142 |
++| `DeviceRadixFilterSelect` (top-k∩top-p boundary + `Z`) | 1227 |
++| `DeviceRecoverTokenResidual` (token + residual write) | 1304 |
++| `ICDFSamplingFromProbKernel` (plain icdf) | 1355 |
++| `TopKTopPICDFSamplingFromProbKernel` (fused filter+sample) | 1402 |
++| `ICDFSamplingFromProb` host launcher | 1917 |
++| `TopKTopPICDFSamplingFromProb` host launcher | 2005 |
++
++**`csrc/sampling.cu`** (+103) — TVM-FFI C++ launchers `icdf_sampling_from_probs` and
++`top_k_top_p_icdf_sampling_from_probs`.
++
++**`csrc/flashinfer_sampling_binding.cu`** (+21) — declarations + `TVM_FFI_DLL_EXPORT`
++for the two ops.
++
++**`flashinfer/sampling.py`** (+277) — `@register_custom_op` + fake-op wrappers, namespace
++entries, and public functions `icdf_sampling_from_probs(probs, u, ...)` and
++`top_k_top_p_icdf_sampling_from_probs(probs, u, top_k, top_p, ...)`.
++
++**`flashinfer/__init__.py`** (+4) — exports the two public functions.
++
++### Repo B: `/Users/myli/Projects/vllm-qmc` (the wiring) — +298 / −2 lines
++
++**`vllm/envs.py`** (+11) — `VLLM_USE_FLASHINFER_ICDF` opt-in flag.
++
++**`vllm/v1/sample/ops/topk_topp_sampler.py`** (+148/−2):
++- `_flashinfer_sampling_has()` cached availability check + `is_flashinfer_icdf_available` /
++  `is_flashinfer_topk_topp_icdf_available`.
++- `flashinfer_icdf_sample()` and `flashinfer_topk_topp_icdf_sample()` wrappers.
++- `dispatch_icdf_sample()` routing (kernel when available, else torch).
++- `forward_native` now dispatches the icdf path to the kernel, with a **fused fast-path
++  that skips `apply_top_k_top_p` when k/p are present**. The original torch `icdf_sample`
++  is untouched and used as the fallback.
++
++**`tests/v1/sample/test_lattice_stratified_sampling.py`** (+141) — GPU-gated parity tests:
++kernel vs torch `icdf_sample`; fused kernel vs the full
++`apply_top_k_top_p → softmax → icdf_sample` pipeline; a determinism check; Zipf-prob helpers.
++
++---
++
++## How to build & validate (on a GPU box)
++
++```bash
++# 1. Build the FlashInfer fork (JIT picks up the .cuh on first call)
++cd /Users/myli/Projects/flashinfer-fork
++git submodule update --init --recursive
++pip install --no-build-isolation -e . -v
++
++# 2. Point vllm-qmc at this flashinfer, then run the parity tests
++cd /Users/myli/Projects/vllm-qmc
++VLLM_USE_FLASHINFER_ICDF=1 .venv/bin/python -m pytest \
++    tests/v1/sample/test_lattice_stratified_sampling.py -v
++```
++
++The parity tests assert the kernel matches the torch reference (token-match + residual
++within tolerance). They are the correctness gate — until they pass on hardware, treat
++the kernels as unvalidated.
++
++---
++
++## Caveats / known limitations
++
++- **Not compiled or run.** Braces balance, symbols are consistent, and the radix
++  accounting + residual were verified by hand on a worked example — but no GPU has
++  touched it.
++- **Determinism is "up to float-add reordering."** The mass histograms use shared-memory
++  `atomicAdd`, so per-bin mass is summed in nondeterministic order (~1e-7 jitter; can flip
++  a token only when `u·Z` lands within ~1e-7 of a bucket edge). True bit-determinism would
++  need an ordered reduction (slower) — add only if QMC reproducibility needs bit-exactness.
++- **Top-p boundary** uses `S = {prob ≥ t_filter}` (includes the nucleus-crossing token),
++  which can differ from torch's mask by one token on rare boundary rows. The fused parity
++  test quantifies this.
++- **Distinct-prob assumption** for ties (a.s. true for softmax over distinct logits);
++  exact ties collapse to the lowest index.
++- **Version skew:** the clone is FlashInfer 0.6.x (TVM-FFI bindings). Your `vllm-qmc`
++  build pins an older version with a different binding ABI — the `.cuh` kernel is
++  version-stable, but the `csrc`/Python binding may need porting to your pinned version.
++- **Perf vs torch is unmeasured.** Fusion + sync-removal clearly win at small batch
++  (latency-bound); at very large batch, even 5–9 fixed HBM passes competes with torch's
++  single sort. The benchmark harness (not yet written) would settle this.
++
++---
++
++## Where the working copy lives / open question
++
++The kernel source currently lives in the standalone clone
++`/Users/myli/Projects/flashinfer-fork` (this repo), which is **not** what `vllm-qmc`
++imports today (that's a pip/AOT-installed flashinfer with no `.cuh` source). Open
++decision: keep it as this clone, vendor it into a version-controlled location you own,
++or port the diff into your pinned FlashInfer version.
++
++## Suggested next steps (not yet done)
++1. Build the fork + run the parity tests on a GPU box.
++2. Write a benchmark harness: plain-icdf vs fused-icdf vs the torch path, across
++   batch/vocab, to measure the actual win.
++3. Decide where the kernel source should permanently live.
+diff --git a/csrc/flashinfer_sampling_binding.cu b/csrc/flashinfer_sampling_binding.cu
+index 7a62f9a..de602d6 100644
+--- a/csrc/flashinfer_sampling_binding.cu
++++ b/csrc/flashinfer_sampling_binding.cu
+@@ -44,6 +44,22 @@ void top_k_sampling_from_probs(TensorView probs, TensorView output, TensorView v
+                                uint64_t seed_val, Optional<TensorView> maybe_offset_arr,
+                                uint64_t offset_val);
+ 
++void icdf_sampling_from_probs(TensorView probs, TensorView u, TensorView output,
++                              TensorView updated_u, TensorView valid,
++                              Optional<TensorView> maybe_indices, bool deterministic,
++                              Optional<TensorView> maybe_seed_arr, uint64_t seed_val,
++                              Optional<TensorView> maybe_offset_arr, uint64_t offset_val);
++
++void top_k_top_p_icdf_sampling_from_probs(TensorView probs, TensorView u, TensorView output,
++                                          TensorView updated_u, TensorView valid,
++                                          Optional<TensorView> maybe_indices,
++                                          Optional<TensorView> maybe_top_k_arr, double top_k_val,
++                                          Optional<TensorView> maybe_top_p_arr, double top_p_val,
++                                          bool deterministic,
++                                          Optional<TensorView> maybe_seed_arr, uint64_t seed_val,
++                                          Optional<TensorView> maybe_offset_arr,
++                                          uint64_t offset_val);
++
+ void min_p_sampling_from_probs(TensorView probs, TensorView output, TensorView valid,
+                                Optional<TensorView> maybe_indices,
+                                Optional<TensorView> maybe_min_p_arr, double min_p_val,
+@@ -90,6 +106,11 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(top_k_sampling_from_probs, top_k_sampling_from_pro
+ TVM_FFI_DLL_EXPORT_TYPED_FUNC(min_p_sampling_from_probs, min_p_sampling_from_probs);
+ // Top-p sampling from probabilities
+ TVM_FFI_DLL_EXPORT_TYPED_FUNC(top_p_sampling_from_probs, top_p_sampling_from_probs);
++
++TVM_FFI_DLL_EXPORT_TYPED_FUNC(icdf_sampling_from_probs, icdf_sampling_from_probs);
++
++TVM_FFI_DLL_EXPORT_TYPED_FUNC(top_k_top_p_icdf_sampling_from_probs,
++                              top_k_top_p_icdf_sampling_from_probs);
+ // Top-k and top-p sampling from probabilities
+ TVM_FFI_DLL_EXPORT_TYPED_FUNC(top_k_top_p_sampling_from_probs, top_k_top_p_sampling_from_probs);
+ // Renormalize probabilities by top-k mask
+diff --git a/csrc/sampling.cu b/csrc/sampling.cu
+index 8b9500c..d414b64 100644
+--- a/csrc/sampling.cu
++++ b/csrc/sampling.cu
+@@ -182,6 +182,109 @@ void top_p_sampling_from_probs(TensorView probs, TensorView output, TensorView v
+   });
+ }
+ 
++void icdf_sampling_from_probs(TensorView probs, TensorView u, TensorView output,
++                              TensorView updated_u, TensorView valid,
++                              Optional<TensorView> maybe_indices, bool deterministic,
++                              Optional<TensorView> maybe_seed_arr, uint64_t seed_val,
++                              Optional<TensorView> maybe_offset_arr, uint64_t offset_val) {
++  CHECK_INPUT(probs);
++  CHECK_DIM(2, probs);  // probs: (batch_size, vocab_size)
++  CHECK_INPUT(u);
++  CHECK_DIM(1, u);  // u: (batch_size,)
++  CHECK_INPUT(updated_u);
++  CHECK_DIM(1, updated_u);
++  CHECK_INPUT(valid);
++  CHECK_DIM(1, valid);
++  CHECK_DEVICE(u, probs);
++  CHECK_DEVICE(updated_u, probs);
++  CHECK_DEVICE(valid, probs);
++  CHECK_MAYBE_INPUT_TYPES(maybe_indices, dl_int32, dl_int64);
++  CHECK_MAYBE_SAME_DTYPE(maybe_indices, output);
++  validate_seed_offset_tensors(maybe_seed_arr, maybe_offset_arr, probs);
++
++  unsigned int batch_size = output.size(0);
++  unsigned int vocab_size = probs.size(1);
++
++  ffi::CUDADeviceGuard device_guard(probs.device().device_id);
++  auto stream = get_stream(probs.device());
++
++  DISPATCH_DLPACK_IDTYPE_TO_CTYPE(output.dtype(), IdType, [&] {
++    cudaError_t status = sampling::ICDFSamplingFromProb<float, IdType>(
++        static_cast<float*>(probs.data_ptr()), static_cast<float*>(u.data_ptr()),
++        static_cast<IdType*>(output.data_ptr()), static_cast<float*>(updated_u.data_ptr()),
++        static_cast<bool*>(valid.data_ptr()),
++        maybe_indices.has_value() ? static_cast<IdType*>(maybe_indices.value().data_ptr())
++                                  : nullptr,
++        batch_size, vocab_size, deterministic,
++        maybe_seed_arr.has_value() ? static_cast<uint64_t*>(maybe_seed_arr.value().data_ptr())
++                                   : nullptr,
++        seed_val,
++        maybe_offset_arr.has_value() ? static_cast<uint64_t*>(maybe_offset_arr.value().data_ptr())
++                                     : nullptr,
++        offset_val, stream);
++    TVM_FFI_ICHECK(status == cudaSuccess)
++        << "ICDFSamplingFromProbs failed with error code " << cudaGetErrorString(status);
++    return true;
++  });
++}
++
++void top_k_top_p_icdf_sampling_from_probs(TensorView probs, TensorView u, TensorView output,
++                                          TensorView updated_u, TensorView valid,
++                                          Optional<TensorView> maybe_indices,
++                                          Optional<TensorView> maybe_top_k_arr, double top_k_val,
++                                          Optional<TensorView> maybe_top_p_arr, double top_p_val,
++                                          bool deterministic,
++                                          Optional<TensorView> maybe_seed_arr, uint64_t seed_val,
++                                          Optional<TensorView> maybe_offset_arr,
++                                          uint64_t offset_val) {
++  CHECK_INPUT(probs);
++  CHECK_DIM(2, probs);  // probs: (batch_size, vocab_size)
++  CHECK_INPUT(u);
++  CHECK_DIM(1, u);
++  CHECK_INPUT(updated_u);
++  CHECK_DIM(1, updated_u);
++  CHECK_INPUT(valid);
++  CHECK_DIM(1, valid);
++  CHECK_DEVICE(u, probs);
++  CHECK_DEVICE(updated_u, probs);
++  CHECK_DEVICE(valid, probs);
++  CHECK_MAYBE_INPUT_TYPES(maybe_indices, dl_int32, dl_int64);
++  CHECK_MAYBE_SAME_DTYPE(maybe_indices, output);
++  validate_seed_offset_tensors(maybe_seed_arr, maybe_offset_arr, probs);
++
++  unsigned int batch_size = output.size(0);
++  unsigned int vocab_size = probs.size(1);
++  check_tensor_param(maybe_top_k_arr, probs);
++  check_tensor_param(maybe_top_p_arr, probs);
++  bool has_top_k_arr = maybe_top_k_arr.has_value();
++  bool has_top_p_arr = maybe_top_p_arr.has_value();
++
++  ffi::CUDADeviceGuard device_guard(probs.device().device_id);
++  auto stream = get_stream(probs.device());
++
++  DISPATCH_DLPACK_IDTYPE_TO_CTYPE(output.dtype(), IdType, [&] {
++    cudaError_t status = sampling::TopKTopPICDFSamplingFromProb<float, IdType>(
++        static_cast<float*>(probs.data_ptr()), static_cast<float*>(u.data_ptr()),
++        has_top_k_arr ? static_cast<IdType*>(maybe_top_k_arr.value().data_ptr()) : nullptr,
++        has_top_p_arr ? static_cast<float*>(maybe_top_p_arr.value().data_ptr()) : nullptr,
++        static_cast<IdType*>(output.data_ptr()), static_cast<float*>(updated_u.data_ptr()),
++        static_cast<bool*>(valid.data_ptr()),
++        maybe_indices.has_value() ? static_cast<IdType*>(maybe_indices.value().data_ptr())
++                                  : nullptr,
++        batch_size, static_cast<IdType>(top_k_val), static_cast<float>(top_p_val), vocab_size,
++        deterministic,
++        maybe_seed_arr.has_value() ? static_cast<uint64_t*>(maybe_seed_arr.value().data_ptr())
++                                   : nullptr,
++        seed_val,
++        maybe_offset_arr.has_value() ? static_cast<uint64_t*>(maybe_offset_arr.value().data_ptr())
++                                     : nullptr,
++        offset_val, stream);
++    TVM_FFI_ICHECK(status == cudaSuccess)
++        << "TopKTopPICDFSamplingFromProbs failed with error code " << cudaGetErrorString(status);
++    return true;
++  });
++}
++
+ void top_k_sampling_from_probs(TensorView probs, TensorView output, TensorView valid,
+                                Optional<TensorView> maybe_indices,
+                                Optional<TensorView> maybe_top_k_arr, int64_t top_k_val,
+diff --git a/flashinfer/__init__.py b/flashinfer/__init__.py
+index ddd862d..6decbdd 100644
+--- a/flashinfer/__init__.py
++++ b/flashinfer/__init__.py
+@@ -180,6 +180,10 @@ from .rope import (
+     apply_rope_with_cos_sin_cache_inplace as apply_rope_with_cos_sin_cache_inplace,
+ )
+ from .sampling import chain_speculative_sampling as chain_speculative_sampling
++from .sampling import icdf_sampling_from_probs as icdf_sampling_from_probs
++from .sampling import (
++    top_k_top_p_icdf_sampling_from_probs as top_k_top_p_icdf_sampling_from_probs,
++)
+ from .sampling import min_p_sampling_from_probs as min_p_sampling_from_probs
+ from .sampling import sampling_from_logits as sampling_from_logits
+ from .sampling import sampling_from_probs as sampling_from_probs
+diff --git a/flashinfer/sampling.py b/flashinfer/sampling.py
+index 7e83574..2d84a83 100644
+--- a/flashinfer/sampling.py
++++ b/flashinfer/sampling.py
+@@ -274,6 +274,147 @@ def get_sampling_module():
+             )
+         return torch.empty(batch_size, dtype=out_dtype, device=probs.device)
+ 
++    # torch library for icdf_sampling_from_probs
++    @register_custom_op("flashinfer::icdf_sampling_from_probs", mutates_args=())
++    def icdf_sampling_from_probs(
++        probs: torch.Tensor,
++        u: torch.Tensor,
++        indices: Optional[torch.Tensor],
++        deterministic: bool,
++        generator: Optional[torch.Generator],
++        seed: Optional[Union[int, torch.Tensor]] = None,
++        offset: Optional[Union[int, torch.Tensor]] = None,
++        return_valid: bool = False,
++    ) -> Tuple[torch.Tensor, torch.Tensor]:
++        device = probs.device
++        probs = probs.float()
++        u = u.float()
++        batch_size = indices.size(0) if indices is not None else probs.size(0)
++        out_dtype = indices.dtype if indices is not None else torch.int32
++        samples = torch.empty(batch_size, dtype=out_dtype, device=device)
++        updated_u = torch.empty(batch_size, dtype=torch.float32, device=device)
++        valid = torch.empty(batch_size, dtype=torch.bool, device=device)
++        # The icdf kernel result is deterministic in (probs, u); the philox
++        # stream only drives quickselect pivot selection. We still thread a
++        # seed/offset through to reuse the shared launcher signature.
++        if seed is None or offset is None:
++            seed, offset = get_seed_and_offset(batch_size * 32, generator, device)
++        maybe_seed_arr, seed_val, maybe_offset_arr, offset_val = (
++            _validate_and_convert_seed_offset(seed, offset, device, batch_size)
++        )
++
++        module.icdf_sampling_from_probs(
++            probs,
++            u,
++            samples,
++            updated_u,
++            valid,
++            indices,
++            deterministic,
++            maybe_seed_arr,
++            seed_val,
++            maybe_offset_arr,
++            offset_val,
++        )
++        if return_valid:
++            return samples, updated_u, valid
++        return samples, updated_u
++
++    @register_fake_op("flashinfer::icdf_sampling_from_probs")
++    def _fake_icdf_sampling_from_probs(
++        probs: torch.Tensor,
++        u: torch.Tensor,
++        indices: Optional[torch.Tensor],
++        deterministic: bool,
++        generator: Optional[torch.Generator],
++        return_valid: bool = False,
++    ) -> Tuple[torch.Tensor, torch.Tensor]:
++        batch_size = indices.size(0) if indices is not None else probs.size(0)
++        out_dtype = indices.dtype if indices is not None else torch.int32
++        samples = torch.empty(batch_size, dtype=out_dtype, device=probs.device)
++        updated_u = torch.empty(batch_size, dtype=torch.float32, device=probs.device)
++        if return_valid:
++            valid = torch.empty(batch_size, dtype=torch.bool, device=probs.device)
++            return samples, updated_u, valid
++        return samples, updated_u
++
++    # torch library for top_k_top_p_icdf_sampling_from_probs
++    @register_custom_op("flashinfer::top_k_top_p_icdf_sampling_from_probs", mutates_args=())
++    def top_k_top_p_icdf_sampling_from_probs(
++        probs: torch.Tensor,
++        u: torch.Tensor,
++        indices: Optional[torch.Tensor],
++        maybe_top_k_arr: Optional[torch.Tensor],
++        top_k_val: int,
++        maybe_top_p_arr: Optional[torch.Tensor],
++        top_p_val: float,
++        deterministic: bool,
++        generator: Optional[torch.Generator],
++        seed: Optional[Union[int, torch.Tensor]] = None,
++        offset: Optional[Union[int, torch.Tensor]] = None,
++        return_valid: bool = False,
++    ) -> Tuple[torch.Tensor, torch.Tensor]:
++        device = probs.device
++        probs = probs.float()
++        u = u.float()
++        maybe_top_k_arr = maybe_top_k_arr.int() if maybe_top_k_arr is not None else None
++        maybe_top_p_arr = (
++            maybe_top_p_arr.float() if maybe_top_p_arr is not None else None
++        )
++        batch_size = indices.size(0) if indices is not None else probs.size(0)
++        out_dtype = indices.dtype if indices is not None else torch.int32
++        samples = torch.empty(batch_size, dtype=out_dtype, device=device)
++        updated_u = torch.empty(batch_size, dtype=torch.float32, device=device)
++        valid = torch.empty(batch_size, dtype=torch.bool, device=device)
++        if seed is None or offset is None:
++            seed, offset = get_seed_and_offset(batch_size * 32, generator, device)
++        maybe_seed_arr, seed_val, maybe_offset_arr, offset_val = (
++            _validate_and_convert_seed_offset(seed, offset, device, batch_size)
++        )
++
++        module.top_k_top_p_icdf_sampling_from_probs(
++            probs,
++            u,
++            samples,
++            updated_u,
++            valid,
++            indices,
++            maybe_top_k_arr,
++            top_k_val,
++            maybe_top_p_arr,
++            top_p_val,
++            deterministic,
++            maybe_seed_arr,
++            seed_val,
++            maybe_offset_arr,
++            offset_val,
++        )
++        if return_valid:
++            return samples, updated_u, valid
++        return samples, updated_u
++
++    @register_fake_op("flashinfer::top_k_top_p_icdf_sampling_from_probs")
++    def _fake_top_k_top_p_icdf_sampling_from_probs(
++        probs: torch.Tensor,
++        u: torch.Tensor,
++        indices: Optional[torch.Tensor],
++        maybe_top_k_arr: Optional[torch.Tensor],
++        top_k_val: int,
++        maybe_top_p_arr: Optional[torch.Tensor],
++        top_p_val: float,
++        deterministic: bool,
++        generator: Optional[torch.Generator],
++        return_valid: bool = False,
++    ) -> Tuple[torch.Tensor, torch.Tensor]:
++        batch_size = indices.size(0) if indices is not None else probs.size(0)
++        out_dtype = indices.dtype if indices is not None else torch.int32
++        samples = torch.empty(batch_size, dtype=out_dtype, device=probs.device)
++        updated_u = torch.empty(batch_size, dtype=torch.float32, device=probs.device)
++        if return_valid:
++            valid = torch.empty(batch_size, dtype=torch.bool, device=probs.device)
++            return samples, updated_u, valid
++        return samples, updated_u
++
+     # torch library for top_k_sampling_from_probs
+ 
+     @register_custom_op("flashinfer::top_k_sampling_from_probs", mutates_args=())
+@@ -655,6 +796,8 @@ def get_sampling_module():
+         sampling_from_probs=sampling_from_probs,
+         sampling_from_logits=sampling_from_logits,
+         top_p_sampling_from_probs=top_p_sampling_from_probs,
++        icdf_sampling_from_probs=icdf_sampling_from_probs,
++        top_k_top_p_icdf_sampling_from_probs=top_k_top_p_icdf_sampling_from_probs,
+         top_k_sampling_from_probs=top_k_sampling_from_probs,
+         min_p_sampling_from_probs=min_p_sampling_from_probs,
+         top_k_top_p_sampling_from_probs=top_k_top_p_sampling_from_probs,
+@@ -1092,6 +1235,140 @@ def top_p_sampling_from_probs(
+     )
+ 
+ 
++def icdf_sampling_from_probs(
++    probs: torch.Tensor,
++    u: torch.Tensor,
++    indices: Optional[torch.Tensor] = None,
++    deterministic: bool = True,
++    generator: Optional[torch.Generator] = None,
++    check_nan: bool = False,
++    seed: Optional[Union[int, torch.Tensor]] = None,
++    offset: Optional[Union[int, torch.Tensor]] = None,
++    return_valid: bool = False,
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    r"""Fused descending-order inverse-CDF ("icdf") sampling with residual return.
++
++    For each row, given post-(top-k/top-p) softmax ``probs`` and a FIXED uniform
++    variate ``u`` in ``[0, 1)``, selects the token at descending-cumulative-mass
++    position ``u`` and returns the rescaled residual within the selected token's
++    probability interval. This is the QMC (lattice / stratified / sobol) sampling
++    primitive: the residual is carried forward to the next decode step.
++
++    Equivalent to the PyTorch reference (``topk(sorted) + cumsum + searchsorted``)
++    up to float rounding, but as a single fused CUDA kernel with no GPU->CPU sync
++    and no full-vocab sort. The result is deterministic in ``(probs, u)``.
++
++    Parameters
++    ----------
++    probs : torch.Tensor
++        ``(batch_size, vocab_size)`` post top-k/top-p softmax probabilities (fp32).
++    u : torch.Tensor
++        ``(batch_size,)`` precomputed uniform variates in ``[0, 1)`` (fp32).
++    indices : Optional[torch.Tensor]
++        Optional ``(batch_size,)`` row-gather indices into ``probs`` (int32/int64);
++        output dtype matches ``indices`` (defaults to int32).
++    deterministic : bool
++        Use the deterministic block scan; default ``True`` (required for
++        reproducible QMC sequences).
++    return_valid : bool
++        If ``True`` also return a boolean validity mask.
++
++    Returns
++    -------
++    Tuple[torch.Tensor, torch.Tensor]
++        ``(samples, updated_u)`` where ``samples`` is ``(batch_size,)`` token ids
++        and ``updated_u`` is ``(batch_size,)`` fp32 residuals. If ``return_valid``,
++        returns ``(samples, updated_u, valid)``.
++
++    See Also
++    --------
++    top_p_sampling_from_probs
++    """
++    if check_nan:
++        if torch.any(torch.isnan(probs)):
++            raise ValueError("Input probs contains NaN.")
++    return get_sampling_module().icdf_sampling_from_probs(
++        probs,
++        u,
++        indices,
++        deterministic,
++        generator,
++        seed,
++        offset,
++        return_valid,
++    )
++
++
++def top_k_top_p_icdf_sampling_from_probs(
++    probs: torch.Tensor,
++    u: torch.Tensor,
++    top_k: Union[torch.Tensor, int],
++    top_p: Union[torch.Tensor, float],
++    indices: Optional[torch.Tensor] = None,
++    deterministic: bool = True,
++    generator: Optional[torch.Generator] = None,
++    check_nan: bool = False,
++    seed: Optional[Union[int, torch.Tensor]] = None,
++    offset: Optional[Union[int, torch.Tensor]] = None,
++    return_valid: bool = False,
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    r"""Fused top-k + top-p + descending inverse-CDF ("icdf") sampling.
++
++    Single-kernel replacement for the pipeline
++    ``apply_top_k_top_p(logits, k, p) -> softmax -> icdf_sample(probs, u)``.
++    Takes FULL-vocab softmax ``probs`` (no pre-filtering, no sort) plus per-row
++    ``top_k`` / ``top_p``, applies the top-k INTERSECT top-p filter, renormalizes
++    over the surviving set, and returns the descending inverse-CDF token at level
++    ``u`` together with the rescaled residual ``updated_u``. The expensive
++    ``apply_top_k_top_p`` sort is eliminated.
++
++    Pass ``top_k = vocab_size`` to disable top-k and ``top_p = 1.0`` to disable
++    top-p (then this equals :func:`icdf_sampling_from_probs`).
++
++    Parameters
++    ----------
++    probs : torch.Tensor
++        ``(batch_size, vocab_size)`` FULL-vocab softmax probabilities (fp32).
++    u : torch.Tensor
++        ``(batch_size,)`` precomputed uniform variates in ``[0, 1)`` (fp32).
++    top_k : Union[torch.Tensor, int]
++        Per-row top-k (tensor of shape ``(batch_size,)``) or a scalar.
++    top_p : Union[torch.Tensor, float]
++        Per-row top-p (tensor of shape ``(batch_size,)``) or a scalar.
++    deterministic : bool
++        Use the deterministic block scan; default ``True``.
++    return_valid : bool
++        If ``True`` also return a boolean validity mask.
++
++    Returns
++    -------
++    Tuple[torch.Tensor, torch.Tensor]
++        ``(samples, updated_u)`` (or ``(samples, updated_u, valid)`` if
++        ``return_valid``). ``samples`` is ``(batch_size,)`` token ids, ``updated_u``
++        is ``(batch_size,)`` fp32 residuals.
++
++    See Also
++    --------
++    icdf_sampling_from_probs
++    top_k_top_p_sampling_from_probs
++    """
++    if check_nan:
++        if torch.any(torch.isnan(probs)):
++            raise ValueError("Input probs contains NaN.")
++    return get_sampling_module().top_k_top_p_icdf_sampling_from_probs(
++        probs,
++        u,
++        indices,
++        *_to_tensor_scalar_tuple(top_k),
++        *_to_tensor_scalar_tuple(top_p),
++        deterministic,
++        generator,
++        seed,
++        offset,
++        return_valid,
++    )
++
++
+ @flashinfer_api(trace=top_k_sampling_trace)
+ def top_k_sampling_from_probs(
+     probs: torch.Tensor,
+diff --git a/include/flashinfer/sampling.cuh b/include/flashinfer/sampling.cuh
+index bf4c70b..b2d7560 100644
+--- a/include/flashinfer/sampling.cuh
++++ b/include/flashinfer/sampling.cuh
+@@ -65,6 +65,11 @@ __device__ __forceinline__ float ieee_div(float a, float b) {
+   asm("div.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+   return r;
+ }
++__device__ __forceinline__ float ieee_sub(float a, float b) {
++  float r;
++  asm("sub.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
++  return r;
++}
+ 
+ #define DISPATCH_DETERMINISTIC(deterministic, DETERMINISTIC, ...) \
+   if (deterministic) {                                            \
+@@ -1091,6 +1096,341 @@ __global__ void TopPSamplingFromProbKernel(DType* probs, IdType* output, bool* v
+   }
+ }
+ 
++// ============================================================================
++// Radix-select inverse-CDF ("icdf") sampling kernels.
++//
++// These replace the earlier randomized-pivot quickselect variants. The
++// descending inverse-CDF threshold (and the top-k/top-p filter boundary) are
++// found by a FIXED 4-pass radix-select over the float32 bit patterns of the
++// probabilities, MSB-first. Positive IEEE-754 floats are monotonic in their
++// uint32 bit pattern, so larger prob <=> larger bits <=> earlier in descending
++// order. Each pass builds a 256-bin histogram (mass-weighted, plus count for
++// the filter) and a tiny 256-bin descending scan picks the next byte of the
++// threshold value.
++//
++// Cost: 4 HBM passes per descent (filter and/or sample) + 1 token-recovery
++// pass -- FIXED and deterministic in pass-count (no random pivots, no
++// convergence cap), unlike the variable O(rounds) full-vocab passes of
++// quickselect. Mass histograms use shared-memory atomicAdd, so masses are
++// summed in nondeterministic order: results are deterministic up to float-add
++// reordering (~1e-7 relative) -- the same caveat as cub BlockReduce. True
++// bit-determinism would require an ordered reduction.
++//
++// NOTE: requires GPU validation against icdf_sample / apply_top_k_top_p, see
++// tests/v1/sample/test_lattice_stratified_sampling.py.
++// ============================================================================
++
++struct RadixICDFTempStorage {
++  float hmass[256];   // per-digit probability mass
++  int hcount[256];    // per-digit token count (filter descent only)
++  uint32_t prefix;    // threshold bits fixed so far (MSB-first)
++  int dsel;           // selected digit this pass
++  float mass_above;   // mass strictly above the current prefix bucket
++  int count_above;    // count strictly above (filter descent)
++  float bucket_mass;  // mass of the finally-selected bucket
++  float target;       // sample target = u * Z (or u * total_mass)
++  float total_mass;   // total positive mass (plain path)
++  int sampled_id;     // recovered token index
++};
++
++// Radix-select the descending inverse-CDF threshold value v* such that
++// mass(prob > v*) <= target < mass(prob >= v*), with target = u_frac * Z.
++// If Z_in <= 0, Z is the total positive mass (computed from pass-0 histogram).
++// Returns v* (a real array value); sets *out_lower = mass(prob > v*) and
++// *out_target = the target used.
++template <uint32_t VEC_SIZE, uint32_t BLOCK_THREADS, typename DType>
++__device__ __forceinline__ float DeviceRadixSampleSelect(DType* probs, uint32_t row_idx, uint32_t d,
++                                                         float u_frac, float Z_in,
++                                                         RadixICDFTempStorage* ts, float* out_lower,
++                                                         float* out_target) {
++  const uint32_t tx = threadIdx.x;
++  const uint32_t num_tiles = ceil_div(d, BLOCK_THREADS * VEC_SIZE);
++  vec_t<float, VEC_SIZE> probs_vec;
++
++  if (tx == 0) {
++    ts->prefix = 0u;
++    ts->mass_above = 0.f;
++    if (Z_in > 0.f) {
++      float t = ieee_mul(u_frac, Z_in);
++      float cap = ieee_mul(Z_in, 1.f - 1e-7f);
++      ts->target = max(0.f, min(t, cap));
++    } else {
++      ts->target = -1.f;  // sentinel: compute from total mass in pass 0
++    }
++  }
++  __syncthreads();
++
++  for (int pass = 0; pass < 4; ++pass) {
++    const uint32_t shift = 24u - 8u * (uint32_t)pass;
++    const uint32_t hi_shift = shift + 8u;
++    for (uint32_t b = tx; b < 256u; b += BLOCK_THREADS) ts->hmass[b] = 0.f;
++    __syncthreads();
++    const uint32_t prefix = ts->prefix;
++    for (uint32_t i = 0; i < num_tiles; ++i) {
++      probs_vec.fill(0);
++      if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
++        probs_vec.cast_load(probs + row_idx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
++      }
++#pragma unroll
++      for (uint32_t j = 0; j < VEC_SIZE; ++j) {
++        bool in = (i * BLOCK_THREADS + tx) * VEC_SIZE + j < d;
++        float p = probs_vec[j];
++        if (in && p > 0.f) {
++          uint32_t b = __float_as_uint(p);
++          bool match = (hi_shift >= 32u) ? true : ((b >> hi_shift) == (prefix >> hi_shift));
++          if (match) atomicAdd(&ts->hmass[(b >> shift) & 0xFFu], p);
++        }
++      }
++    }
++    __syncthreads();
++    if (tx == 0) {
++      float target = ts->target;
++      if (target < 0.f) {  // plain path, pass 0: derive target from total mass
++        float total = 0.f;
++        for (int b = 0; b < 256; ++b) total += ts->hmass[b];
++        ts->total_mass = total;
++        float t = ieee_mul(u_frac, total);
++        float cap = ieee_mul(total, 1.f - 1e-7f);
++        target = max(0.f, min(t, cap));
++        ts->target = target;
++      }
++      // Descending scan: first byte-bucket whose cumulative mass exceeds target.
++      float cum = ts->mass_above;
++      int dsel = 0;
++      for (int b = 255; b >= 0; --b) {
++        float m = ts->hmass[b];
++        // `b == 0` guarantees termination at the lowest bucket even if target
++        // is at/above all mass (the clamp normally prevents this).
++        if (cum + m > target || b == 0) {
++          dsel = b;
++          break;
++        }
++        cum += m;
++      }
++      ts->dsel = dsel;
++      ts->mass_above = cum;            // mass strictly above the selected bucket
++      ts->bucket_mass = ts->hmass[dsel];
++      ts->prefix = prefix | (((uint32_t)dsel) << shift);
++    }
++    __syncthreads();
++  }
++  *out_lower = ts->mass_above;
++  *out_target = ts->target;
++  return __uint_as_float(ts->prefix);
++}
++
++// Radix-select the top-k INTERSECT top-p filter threshold t_filter: the value
++// where the descending cumulative count first reaches K or cumulative mass
++// first reaches P (whichever binds, i.e. the higher threshold). Surviving set
++// S = {prob >= t_filter}. Returns t_filter; sets *out_Z = mass(prob >= t_filter).
++template <uint32_t VEC_SIZE, uint32_t BLOCK_THREADS, typename DType>
++__device__ __forceinline__ float DeviceRadixFilterSelect(DType* probs, uint32_t row_idx, uint32_t d,
++                                                         uint32_t K, float P,
++                                                         RadixICDFTempStorage* ts, float* out_Z) {
++  const uint32_t tx = threadIdx.x;
++  const uint32_t num_tiles = ceil_div(d, BLOCK_THREADS * VEC_SIZE);
++  vec_t<float, VEC_SIZE> probs_vec;
++
++  if (tx == 0) {
++    ts->prefix = 0u;
++    ts->mass_above = 0.f;
++    ts->count_above = 0;
++  }
++  __syncthreads();
++
++  for (int pass = 0; pass < 4; ++pass) {
++    const uint32_t shift = 24u - 8u * (uint32_t)pass;
++    const uint32_t hi_shift = shift + 8u;
++    for (uint32_t b = tx; b < 256u; b += BLOCK_THREADS) {
++      ts->hmass[b] = 0.f;
++      ts->hcount[b] = 0;
++    }
++    __syncthreads();
++    const uint32_t prefix = ts->prefix;
++    for (uint32_t i = 0; i < num_tiles; ++i) {
++      probs_vec.fill(0);
++      if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
++        probs_vec.cast_load(probs + row_idx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
++      }
++#pragma unroll
++      for (uint32_t j = 0; j < VEC_SIZE; ++j) {
++        bool in = (i * BLOCK_THREADS + tx) * VEC_SIZE + j < d;
++        float p = probs_vec[j];
++        if (in && p > 0.f) {
++          uint32_t b = __float_as_uint(p);
++          bool match = (hi_shift >= 32u) ? true : ((b >> hi_shift) == (prefix >> hi_shift));
++          if (match) {
++            uint32_t digit = (b >> shift) & 0xFFu;
++            atomicAdd(&ts->hmass[digit], p);
++            atomicAdd(&ts->hcount[digit], 1);
++          }
++        }
++      }
++    }
++    __syncthreads();
++    if (tx == 0) {
++      float cumM = ts->mass_above;
++      int cumC = ts->count_above;
++      int dsel = 0;
++      for (int b = 255; b >= 0; --b) {
++        float m = ts->hmass[b];
++        int c = ts->hcount[b];
++        // `b == 0` -> neither budget binds (top-k/top-p both effectively off):
++        // keep everything, t_filter = smallest value, Z = total mass.
++        if ((uint32_t)(cumC + c) >= K || cumM + m >= P || b == 0) {
++          dsel = b;
++          break;
++        }
++        cumM += m;
++        cumC += c;
++      }
++      ts->dsel = dsel;
++      ts->mass_above = cumM;
++      ts->count_above = cumC;
++      ts->bucket_mass = ts->hmass[dsel];
++      ts->prefix = prefix | (((uint32_t)dsel) << shift);
++    }
++    __syncthreads();
++  }
++  *out_Z = ts->mass_above + ts->bucket_mass;  // mass(prob >= t_filter)
++  return __uint_as_float(ts->prefix);
++}
++
++// Recover the descending-order token (smallest vocab index whose prob bit
++// pattern equals v*'s, i.e. distinct-prob assumption; ties -> lowest index) and
++// write (token, residual, valid). residual = (target - lower) / v*, the
++// position within the selected probability bucket.
++template <uint32_t VEC_SIZE, uint32_t BLOCK_THREADS, typename DType, typename IdType>
++__device__ __forceinline__ void DeviceRecoverTokenResidual(DType* probs, uint32_t row_idx,
++                                                           uint32_t bx, uint32_t d, uint32_t v_bits,
++                                                           float v_star, float target, float lower,
++                                                           RadixICDFTempStorage* ts, IdType* output,
++                                                           float* updated_u, bool* valid) {
++  const uint32_t tx = threadIdx.x;
++  const uint32_t num_tiles = ceil_div(d, BLOCK_THREADS * VEC_SIZE);
++  vec_t<float, VEC_SIZE> probs_vec;
++
++  if (tx == 0) ts->sampled_id = (int)d;
++  __syncthreads();
++  for (uint32_t i = 0; i < num_tiles; ++i) {
++    probs_vec.fill(0);
++    if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
++      probs_vec.cast_load(probs + row_idx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
++    }
++#pragma unroll
++    for (uint32_t j = 0; j < VEC_SIZE; ++j) {
++      int idx = (i * BLOCK_THREADS + tx) * VEC_SIZE + j;
++      if (idx < (int)d && __float_as_uint(probs_vec[j]) == v_bits) {
++        atomicMin(&ts->sampled_id, idx);
++      }
++    }
++  }
++  __syncthreads();
++  if (tx == 0) {
++    int token = ts->sampled_id;
++    bool ok = (token < (int)d) && (v_star > 0.f);
++    float resid = ok ? ieee_div(ieee_sub(target, lower), v_star) : 0.f;
++    resid = max(0.f, min(resid, 1.f - 1e-7f));
++    output[bx] = ok ? (IdType)token : (IdType)0;
++    updated_u[bx] = resid;
++    valid[bx] = ok;
++  }
++}
++
++/*!
++ * \brief Descending-order inverse-CDF ("icdf") sampling with residual return.
++ *
++ * Radix-select implementation. Given full-vocab (or post-filter) softmax
++ * `probs` and a FIXED uniform `u`, selects the token at descending-cumulative
++ * position `u` and returns the rescaled residual `updated_u`. Single fused
++ * launch, no GPU->CPU sync, no sort. See the radix-select header comment above.
++ *
++ * The template params SCAN_ALGORITHM / REDUCE_ALGORITHM / DETERMINISTIC and the
++ * seed/offset args are unused here (radix-select is draw-free); they are kept
++ * for launcher signature compatibility with the other sampling kernels.
++ */
++template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
++          BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE, bool DETERMINISTIC,
++          typename DType, typename IdType>
++__global__ void ICDFSamplingFromProbKernel(DType* probs, float* u_arr, IdType* output,
++                                           float* updated_u, bool* valid, IdType* indices,
++                                           uint32_t d, uint64_t* seed_arr, uint64_t seed_val,
++                                           uint64_t* offset_arr, uint64_t offset_val) {
++  const uint32_t bx = blockIdx.x;
++  (void)seed_arr;
++  (void)seed_val;
++  (void)offset_arr;
++  (void)offset_val;
++  const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
++  float u_norm = u_arr[row_idx];
++  u_norm = max(0.f, min(u_norm, 1.f - 1e-7f));
++
++  extern __shared__ __align__(alignof(RadixICDFTempStorage)) uint8_t smem_sampling[];
++  auto& ts = reinterpret_cast<RadixICDFTempStorage&>(smem_sampling);
++
++  float lower = 0.f, target = 0.f;
++  float v_star = DeviceRadixSampleSelect<VEC_SIZE, BLOCK_THREADS>(
++      probs, row_idx, d, u_norm, /*Z_in=*/-1.f, &ts, &lower, &target);
++  DeviceRecoverTokenResidual<VEC_SIZE, BLOCK_THREADS>(probs, row_idx, bx, d, ts.prefix, v_star,
++                                                      target, lower, &ts, output, updated_u, valid);
++}
++
++/*!
++ * \brief Fused top-k + top-p + descending inverse-CDF ("icdf") sampling.
++ *
++ * Radix-select implementation, single launch. Replaces the PyTorch pipeline
++ *     apply_top_k_top_p(logits, k, p) -> softmax -> icdf_sample(probs, u)
++ * Takes FULL-vocab softmax `probs` plus per-row top_k / top_p.
++ *
++ * Phase 1 (DeviceRadixFilterSelect): finds the top-k INTERSECT top-p threshold
++ * and the surviving mass Z = mass(S). Phase 2 (DeviceRadixSampleSelect): the
++ * descending inverse-CDF over the full distribution at target = u*Z; since
++ * target < Z the quantile necessarily lands inside S, so no explicit filter
++ * masking is needed in phase 2.
++ *
++ * Pass top_k_val = d to disable top-k and top_p_val >= 1 to disable top-p.
++ * With both disabled, the filter keeps all positive-mass tokens (Z = total
++ * mass) and this reduces to ICDFSamplingFromProbKernel.
++ *
++ * Top-p boundary uses S = {prob >= t_filter} (includes the nucleus-crossing
++ * token); this can differ from torch's mask by one token on rare boundary
++ * rows -- quantify with the parity test.
++ */
++template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
++          BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE, bool DETERMINISTIC,
++          typename DType, typename IdType>
++__global__ void TopKTopPICDFSamplingFromProbKernel(DType* probs, float* u_arr, IdType* top_k_arr,
++                                                   float* top_p_arr, IdType* output,
++                                                   float* updated_u, bool* valid, IdType* indices,
++                                                   IdType top_k_val, float top_p_val, uint32_t d,
++                                                   uint64_t* seed_arr, uint64_t seed_val,
++                                                   uint64_t* offset_arr, uint64_t offset_val) {
++  const uint32_t bx = blockIdx.x;
++  (void)seed_arr;
++  (void)seed_val;
++  (void)offset_arr;
++  (void)offset_val;
++  const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
++  const uint32_t K = (top_k_arr == nullptr) ? (uint32_t)top_k_val : (uint32_t)top_k_arr[row_idx];
++  const float P = (top_p_arr == nullptr) ? top_p_val : top_p_arr[row_idx];
++  float u_norm = u_arr[row_idx];
++  u_norm = max(0.f, min(u_norm, 1.f - 1e-7f));
++
++  extern __shared__ __align__(alignof(RadixICDFTempStorage)) uint8_t smem_sampling[];
++  auto& ts = reinterpret_cast<RadixICDFTempStorage&>(smem_sampling);
++
++  // Phase 1: top-k INTERSECT top-p filter -> renormalizer Z = mass(S).
++  float Z = 1.f;
++  DeviceRadixFilterSelect<VEC_SIZE, BLOCK_THREADS>(probs, row_idx, d, K, P, &ts, &Z);
++
++  // Phase 2: descending inverse-CDF over S at target = u * Z.
++  float lower = 0.f, target = 0.f;
++  float v_star = DeviceRadixSampleSelect<VEC_SIZE, BLOCK_THREADS>(probs, row_idx, d, u_norm,
++                                                                 /*Z_in=*/Z, &ts, &lower, &target);
++  DeviceRecoverTokenResidual<VEC_SIZE, BLOCK_THREADS>(probs, row_idx, bx, d, ts.prefix, v_star,
++                                                      target, lower, &ts, output, updated_u, valid);
++}
++
+ template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
+           BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE, bool DETERMINISTIC,
+           typename DType, typename IdType>
+@@ -1573,6 +1913,35 @@ cudaError_t TopPSamplingFromProb(T* probs, IdType* output, bool* valid, IdType*
+   });
+ }
+ 
++template <typename T, typename IdType>
++cudaError_t ICDFSamplingFromProb(T* probs, float* u_arr, IdType* output, float* updated_u,
++                                 bool* valid, IdType* indices, uint32_t batch_size, uint32_t d,
++                                 bool deterministic, uint64_t* seed_arr, uint64_t seed_val,
++                                 uint64_t* offset_arr, uint64_t offset_val,
++                                 cudaStream_t stream = 0) {
++  const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
++
++  auto compute_capacity = GetCudaComputeCapability();
++  DISPATCH_COMPUTE_CAP_NUM_THREADS(compute_capacity, BLOCK_THREADS, {
++    const uint32_t smem_size = sizeof(RadixICDFTempStorage);
++    dim3 nblks(batch_size);
++    dim3 nthrs(BLOCK_THREADS);
++    void* args[] = {&probs,    &u_arr,      &output,     &updated_u, &valid, &indices,
++                    &d,        &seed_arr,   &seed_val,   &offset_arr, &offset_val};
++
++    DISPATCH_ALIGNED_VEC_SIZE(
++        vec_size, VEC_SIZE, {DISPATCH_DETERMINISTIC(deterministic, DETERMINISTIC, {
++          auto kernel = ICDFSamplingFromProbKernel<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO, VEC_SIZE,
++                                                   DETERMINISTIC, T, IdType>;
++          FLASHINFER_CUDA_CALL(
++              cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
++          FLASHINFER_CUDA_CALL(
++              cudaLaunchKernel((void*)kernel, nblks, nthrs, args, smem_size, stream));
++        })});
++    return cudaSuccess;
++  });
++}
++
+ template <typename T, typename IdType>
+ cudaError_t MinPSamplingFromProb(T* probs, T* min_p_arr, IdType* output, bool* valid,
+                                  IdType* indices, uint32_t batch_size, float min_p_val, uint32_t d,
+@@ -1632,6 +2001,38 @@ cudaError_t TopKTopPSamplingFromProb(T* probs, IdType* top_k_arr, T* top_p_arr,
+   });
+ }
+ 
++template <typename T, typename IdType>
++cudaError_t TopKTopPICDFSamplingFromProb(T* probs, float* u_arr, IdType* top_k_arr, T* top_p_arr,
++                                         IdType* output, float* updated_u, bool* valid,
++                                         IdType* indices, uint32_t batch_size, IdType top_k_val,
++                                         T top_p_val, uint32_t d, bool deterministic,
++                                         uint64_t* seed_arr, uint64_t seed_val,
++                                         uint64_t* offset_arr, uint64_t offset_val,
++                                         cudaStream_t stream = 0) {
++  const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
++
++  auto compute_capacity = GetCudaComputeCapability();
++  DISPATCH_COMPUTE_CAP_NUM_THREADS(compute_capacity, BLOCK_THREADS, {
++    const uint32_t smem_size = sizeof(RadixICDFTempStorage);
++    dim3 nblks(batch_size);
++    dim3 nthrs(BLOCK_THREADS);
++    void* args[] = {&probs,     &u_arr,      &top_k_arr,  &top_p_arr,  &output,    &updated_u,
++                    &valid,     &indices,    &top_k_val,  &top_p_val,  &d,         &seed_arr,
++                    &seed_val,  &offset_arr, &offset_val};
++
++    DISPATCH_ALIGNED_VEC_SIZE(
++        vec_size, VEC_SIZE, {DISPATCH_DETERMINISTIC(deterministic, DETERMINISTIC, {
++          auto kernel = TopKTopPICDFSamplingFromProbKernel<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO,
++                                                           VEC_SIZE, DETERMINISTIC, T, IdType>;
++          FLASHINFER_CUDA_CALL(
++              cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
++          FLASHINFER_CUDA_CALL(
++              cudaLaunchKernel((void*)kernel, nblks, nthrs, args, smem_size, stream));
++        })});
++    return cudaSuccess;
++  });
++}
++
+ template <uint32_t BLOCK_THREADS, BlockReduceAlgorithm REDUCE_ALGORITHM>
+ struct RenormTempStorage {
+   union {

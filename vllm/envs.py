@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     VLLM_LOG_STATS_INTERVAL: float = 10.0
     VLLM_TRACE_FUNCTION: int = 0
     VLLM_USE_FLASHINFER_SAMPLER: bool | None = None
+    VLLM_USE_FLASHINFER_ICDF: bool | None = None
     VLLM_PP_LAYER_PARTITION: str | None = None
     VLLM_CPU_KVCACHE_SPACE: int | None = 0
     VLLM_CPU_OMP_THREADS_BIND: str = "auto"
@@ -701,6 +702,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.environ["VLLM_USE_FLASHINFER_SAMPLER"])
     )
     if "VLLM_USE_FLASHINFER_SAMPLER" in os.environ
+    else None,
+    # If set, vllm will use the fused FlashInfer inverse-CDF (icdf) kernel for
+    # lattice/stratified/sobol QMC sampling instead of the PyTorch
+    # topk+cumsum+searchsorted path. Requires a FlashInfer build that exposes
+    # `flashinfer.sampling.icdf_sampling_from_probs`. Falls back to the
+    # PyTorch `icdf_sample` implementation when unset or unavailable.
+    "VLLM_USE_FLASHINFER_ICDF": lambda: bool(
+        int(os.environ["VLLM_USE_FLASHINFER_ICDF"])
+    )
+    if "VLLM_USE_FLASHINFER_ICDF" in os.environ
     else None,
     # Pipeline stage partition strategy
     "VLLM_PP_LAYER_PARTITION": lambda: os.getenv("VLLM_PP_LAYER_PARTITION", None),

@@ -6,7 +6,12 @@ import pytest
 import torch
 
 from vllm.sampling_params import SamplingParams
-from vllm.v1.sample.ops.topk_topp_sampler import icdf_sample
+from vllm.v1.sample.ops.topk_topp_sampler import (
+    apply_top_k_top_p,
+    flashinfer_icdf_sample,
+    flashinfer_topk_topp_icdf_sample,
+    icdf_sample,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -60,6 +65,140 @@ def test_icdf_sample_sequence_level_u_update():
     assert abs(updated_u[0].item() - expected_u_new) < 1e-5, (
         f"Expected updated_u ≈ {expected_u_new:.4f}, got {updated_u[0].item():.4f}"
     )
+
+
+def _flashinfer_icdf_available() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    try:
+        import flashinfer.sampling  # noqa: F401
+
+        return hasattr(flashinfer.sampling, "icdf_sampling_from_probs")
+    except ImportError:
+        return False
+
+
+def _flashinfer_fused_icdf_available() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    try:
+        import flashinfer.sampling  # noqa: F401
+
+        return hasattr(flashinfer.sampling, "top_k_top_p_icdf_sampling_from_probs")
+    except ImportError:
+        return False
+
+
+def _make_post_filter_probs(
+    batch: int, vocab: int, nnz: int, device: str, seed: int = 0
+) -> torch.Tensor:
+    """Simulate post-(top-k/top-p) softmax probs: `nnz` Zipf-distributed
+    nonzero entries at random vocab positions per row, renormalized to sum 1.
+
+    Distinct probs (no exact ties), matching the kernel's distinct-prob
+    assumption and the torch reference's unspecified tie order.
+    """
+    gen = torch.Generator(device=device).manual_seed(seed)
+    nnz = min(nnz, vocab)
+    ranks = torch.arange(1, nnz + 1, dtype=torch.float32, device=device)
+    base = ranks.pow(-1.1)
+    probs = torch.zeros(batch, vocab, dtype=torch.float32, device=device)
+    for i in range(batch):
+        idx = torch.randperm(vocab, generator=gen, device=device)[:nnz]
+        # Per-row jitter keeps values distinct across rows and within a row.
+        jitter = 1.0 + 0.01 * torch.rand(nnz, generator=gen, device=device)
+        row = base * jitter
+        probs[i].scatter_(0, idx, row / row.sum())
+    return probs
+
+
+@pytest.mark.skipif(
+    not _flashinfer_icdf_available(),
+    reason="FlashInfer icdf kernel not available (needs CUDA + built kernel)",
+)
+@pytest.mark.parametrize("batch", [1, 8, 64])
+@pytest.mark.parametrize("nnz", [50, 200, 1000, 32768])
+def test_flashinfer_icdf_matches_torch(batch: int, nnz: int):
+    """The fused FlashInfer kernel matches the torch icdf_sample reference.
+
+    Tokens must match exactly except for rare boundary flips (u landing on a
+    bucket edge, where float summation order differs between the kernel's
+    mass-reduce and torch's sequential cumsum); updated_u within 1e-4.
+    """
+    device = "cuda"
+    vocab = 32768
+    probs = _make_post_filter_probs(batch, vocab, nnz, device, seed=1234)
+    u = torch.rand(batch, dtype=torch.float32, device=device)
+
+    tok_ref, u_ref = icdf_sample(probs.clone(), u.clone())
+    tok_k, u_k = flashinfer_icdf_sample(probs.clone(), u.clone())
+
+    mismatch = (tok_ref != tok_k).float().mean().item()
+    assert mismatch < 0.01, f"token mismatch rate {mismatch:.4f} too high"
+
+    # On rows where the token agrees, the residual must match closely.
+    agree = tok_ref == tok_k
+    if agree.any():
+        max_u_err = (u_ref[agree] - u_k[agree]).abs().max().item()
+        assert max_u_err < 1e-4, f"updated_u max err {max_u_err:.2e} too high"
+
+    # All outputs must be valid token ids and residuals in range.
+    assert (tok_k >= 0).all() and (tok_k < vocab).all()
+    assert (u_k >= 0).all() and (u_k <= 1.0).all()
+
+
+@pytest.mark.skipif(
+    not _flashinfer_icdf_available(),
+    reason="FlashInfer icdf kernel not available (needs CUDA + built kernel)",
+)
+def test_flashinfer_icdf_deterministic():
+    """Kernel output is deterministic in (probs, u) across repeated calls."""
+    device = "cuda"
+    probs = _make_post_filter_probs(4, 4096, 200, device, seed=7)
+    u = torch.rand(4, dtype=torch.float32, device=device)
+    tok_a, u_a = flashinfer_icdf_sample(probs.clone(), u.clone())
+    tok_b, u_b = flashinfer_icdf_sample(probs.clone(), u.clone())
+    assert torch.equal(tok_a, tok_b)
+    assert torch.equal(u_a, u_b)
+
+
+@pytest.mark.skipif(
+    not _flashinfer_fused_icdf_available(),
+    reason="Fused FlashInfer top-k/top-p+icdf kernel not available",
+)
+@pytest.mark.parametrize("top_k", [50, 1000])
+@pytest.mark.parametrize("top_p", [0.8, 1.0])
+def test_flashinfer_fused_icdf_matches_torch(top_k: int, top_p: float):
+    """Fused (top-k+top-p+icdf) kernel matches the full torch pipeline:
+    apply_top_k_top_p(logits, k, p) -> softmax -> icdf_sample(probs, u).
+
+    The fused kernel takes FULL-vocab softmax + k/p; the reference applies the
+    sort-based filter first. Tokens should agree on the vast majority of rows
+    (rare boundary/nucleus-edge differences are expected and bounded).
+    """
+    device = "cuda"
+    batch, vocab = 64, 32768
+    gen = torch.Generator(device=device).manual_seed(99)
+    logits = torch.randn(batch, vocab, generator=gen, device=device)
+    u = torch.rand(batch, dtype=torch.float32, generator=gen, device=device)
+    k = torch.full((batch,), top_k, dtype=torch.int32, device=device)
+    p = torch.full((batch,), top_p, dtype=torch.float32, device=device)
+
+    # Reference: torch sort-based filter -> softmax -> icdf.
+    ref_logits = apply_top_k_top_p(logits.clone(), k.clone(), p.clone())
+    ref_probs = ref_logits.softmax(dim=-1, dtype=torch.float32)
+    tok_ref, u_ref = icdf_sample(ref_probs, u.clone())
+
+    # Fused kernel: full-vocab softmax + k/p in one launch.
+    full_probs = logits.softmax(dim=-1, dtype=torch.float32)
+    tok_k, u_k = flashinfer_topk_topp_icdf_sample(full_probs, u.clone(), k, p)
+
+    mismatch = (tok_ref != tok_k).float().mean().item()
+    # Boundary/nucleus-edge semantics differ slightly from torch; allow a small
+    # mismatch rate (quantifies the FlashInfer-vs-torch filter boundary gap).
+    assert mismatch < 0.05, f"fused token mismatch rate {mismatch:.4f} too high"
+    assert (tok_k >= 0).all() and (tok_k < vocab).all()
+    assert (u_k >= 0).all() and (u_k <= 1.0).all()
 
 
 def test_icdf_sample_batch():
